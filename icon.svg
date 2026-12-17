@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" role="img" aria-label="小助">
+  <path d="M4.6 6.1c0-1.05.85-1.9 1.9-1.9h11c1.05 0 1.9.85 1.9 1.9v8.2c0 1.05-.85 1.9-1.9 1.9h-5.85L7.4 19.4v-3.2H6.5c-1.05 0-1.9-.85-1.9-1.9V6.1Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M12 5.4l.95 2.35L15.3 8.7l-2.35.95L12 12l-.95-2.35L8.7 8.7l2.35-.95L12 5.4Z" fill="currentColor"/>
+  <circle cx="8.4" cy="13.4" r="1" fill="currentColor"/>
+  <circle cx="12" cy="13.4" r="1" fill="currentColor"/>
+  <circle cx="15.6" cy="13.4" r="1" fill="currentColor"/>
+</svg>

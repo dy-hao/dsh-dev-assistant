@@ -1,0 +1,5 @@
+# dsh.bundle.patch：把 Host 插件插入 profile 的插件列表。
+# 安装请交给 plugin_manager（install_bundle），不要手写 profile 文件。
+- insert:
+    - id: devassistant
+      name: dsh-dev-assistant

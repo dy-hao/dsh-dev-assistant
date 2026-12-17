@@ -1,0 +1,17 @@
+# Local-only development history, screenshots and audit artifacts
+build/
+docs/
+COMPLIANCE.md
+
+# Dependencies and packaged output
+node_modules/
+*.tgz
+*.log
+npm-debug.log*
+
+# Local credentials / editor state
+.npmrc
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

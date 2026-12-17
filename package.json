@@ -1,0 +1,69 @@
+{
+  "name": "dsh-dev-assistant",
+  "version": "0.3.0",
+  "type": "module",
+  "description": "小助（Dev Assistant）：DSH 个人开发助理（全局 + 项目），把一句白话拆成任务并在普通 DSH 会话里执行。独立开源项目，非 DSH / DeepSeek 官方产品。",
+  "icon": "icon.svg",
+  "license": "MIT",
+  "author": "dsh-dev-assistant contributors",
+  "homepage": "https://github.com/dy-hao/dsh-dev-assistant#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dy-hao/dsh-dev-assistant.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dy-hao/dsh-dev-assistant/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "developer-assistant",
+    "task-management",
+    "workbench"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": "./entry.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "entry.js",
+    "index.js",
+    "client.js",
+    "host",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  },
+  "scripts": {
+    "check": "node --check entry.js && node --check index.js && node --check client.js && node --check host/paths.js && node --check host/store.js && node --check host/leaders.js && node --check host/tasks.js && node --check host/tools.js && node --check host/memory.js && node --check host/routes.js && node --check host/prompt.js && node --check host/extract.js && node --check host/meta.js",
+    "test": "node --test test/host/*.test.js test/client/*.test.js"
+  }
+}

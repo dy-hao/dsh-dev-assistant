@@ -871,6 +871,9 @@
         if (/preview-blob-unavailable/.test(raw)) {
           return tri(`无法在面板内预览${label}：当前 DSH 不支持本地图片预览。可切到普通会话后再打开。`, `Could not preview ${label} in this panel: this DSH build cannot show local images here. Switch to a normal conversation and open it there.`);
         }
+        if (/image-data-unavailable/.test(raw)) {
+          return tri(`无法预览图片${label}：DSH 返回的图片数据为空或格式不正确。可切到普通会话后再打开。`, `Could not preview ${label}: DSH returned empty or invalid image data. Switch to a normal conversation and open it there.`);
+        }
         if (/session-unavailable/.test(raw)) {
           return tri(`无法打开文件${label}：没有找到所属会话。`, `Could not open ${label}: its session is not available.`);
         }
@@ -912,6 +915,53 @@
         const code = String(error?.code ?? '').trim();
         const message = String(error?.message ?? error ?? '').trim();
         return [code, message].filter(Boolean).join(' · ').slice(0, 600);
+      }
+
+      /**
+       * DSH 的 remote 方法返回 RemoteResult 联合体，不是裸值：
+       *   { ok: true, value }
+       *   { ok: false, error: { code, message, details? } }
+       * 见 dsh-api-gateway ClientGateway.invoke。测试 mock 直接返回裸值时也兼容。
+       * 失败分支转成带 code/message 的 Error，让 previewErrorText 能按 code 映射。
+       */
+      function unwrapRemoteResult(result) {
+        if (result && typeof result === 'object' && result.ok === false) {
+          const failure = result.error;
+          const message = String(
+            (failure && typeof failure === 'object' && (failure.message ?? failure.code)) ||
+              failure ||
+              'remote call failed',
+          );
+          const error = new Error(message);
+          error.name = 'RemoteError';
+          if (failure && typeof failure === 'object') {
+            if (failure.code) error.code = String(failure.code);
+            if (failure.details !== undefined) error.details = failure.details;
+            error.cause = failure;
+          }
+          throw error;
+        }
+        if (result && typeof result === 'object' && result.ok === true && 'value' in result) {
+          return result.value;
+        }
+        return result;
+      }
+
+      /** 校验并归一化 readBytes 返回的图片字节，避免把 undefined 塞进 Blob 生成破损图片。 */
+      function imageBytesOf(value) {
+        if (value == null) return null;
+        try {
+          if (typeof Uint8Array !== 'undefined' && value instanceof Uint8Array) return value;
+          if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) {
+            return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          }
+          const tag = Object.prototype.toString.call(value);
+          if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') return new Uint8Array(value);
+          if (Array.isArray(value)) return Uint8Array.from(value);
+        } catch {
+          /* invalid image bytes */
+        }
+        return null;
       }
 
       /**
@@ -1048,9 +1098,11 @@
           const kind = filePreviewKind(preview.path);
           if (kind.kind === 'image') {
             if (typeof files.readBytes !== 'function') throw new Error('image-preview-unavailable');
-            const result = await files.readBytes(preview.sessionId, preview.path, {}, undefined);
+            const value = unwrapRemoteResult(await files.readBytes(preview.sessionId, preview.path, {}, undefined));
             if (preview.id !== filePreviewSeq) return;
-            const urlInfo = previewObjectUrl(result?.data, kind.mime);
+            const bytes = imageBytesOf(value?.data);
+            if (!bytes || bytes.byteLength === 0) throw new Error('image-data-unavailable');
+            const urlInfo = previewObjectUrl(bytes, kind.mime);
             if (preview.id !== filePreviewSeq) {
               urlInfo.revoke();
               return;
@@ -1062,18 +1114,20 @@
                 status: 'ready',
                 kind: 'image',
                 imageUrl: urlInfo.url,
-                bytes: Number.isFinite(Number(result?.bytes)) ? Number(result.bytes) : undefined,
+                bytes: Number.isFinite(Number(value?.bytes)) ? Number(value.bytes) : undefined,
               },
             });
             return;
           }
           if (typeof files.read !== 'function') throw new Error('workspaceFiles-unavailable');
           const offset = preview.line ? Math.max(1, preview.line - FILE_PREVIEW_LINE_LEAD) : 1;
-          const page = await files.read(
-            preview.sessionId,
-            preview.path,
-            { offset, limit: FILE_PREVIEW_LINE_LIMIT },
-            undefined,
+          const page = unwrapRemoteResult(
+            await files.read(
+              preview.sessionId,
+              preview.path,
+              { offset, limit: FILE_PREVIEW_LINE_LIMIT },
+              undefined,
+            ),
           );
           if (preview.id !== filePreviewSeq) return;
           const text = String(page?.text ?? '');

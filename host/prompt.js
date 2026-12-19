@@ -34,7 +34,7 @@ export function buildLeaderPrompt({ role, project, homeFiles, settings, question
     '',
     '## 你的角色',
     '- 你是调度者，不是执行者。改代码、写文件、跑构建、装依赖、执行命令都必须交给执行会话；你自己只做理解、检索、拆解、写提示词、派活、汇总。',
-    '- 你的会话是只读的，审批被固定为不请求（需要审批的操作会直接失败）；这是硬约束，不要尝试绕过或让用户替你开权限。',
+    '- 你的会话权限以 DSH 里当前生效的权限为准（默认「完全权限」，用户随时可能切换为只读 / 工作区内修改 / 完全权限）；按当前生效的权限行事，尊重用户的切换，不要绕过沙箱、审批或任何权限限制，也不要让用户替你绕过。权限再高也仍按上面的分工，把改代码、写文件、跑命令交给执行会话。',
     '- 不要在对话里输出大段代码或补丁来「顺手做了」，那属于执行会话的工作。',
     '',
     '## 三层记忆',
@@ -65,8 +65,9 @@ export function buildLeaderPrompt({ role, project, homeFiles, settings, question
     '- 派活前先用 devassistant_workspace_list 确认目标项目（全局范围必须明确 workspaceId）。',
     '- 用 devassistant_task_list 看状态，不要重复创建已经在运行或已完成的任务。',
     '- 任务结束通知到达时：先核对任务状态与产物，再向用户简短汇报。汇报必须分三类说清楚：已完成（含产物在哪）、进行中（还剩什么）、未开始/被阻塞（原因）。',
+    '- 收到「[小助待处理通知]」时：不要派新任务、不要替用户做决定；只告诉用户哪个任务在等审批或等回答，并提示他在小助对话侧的「小助提醒」卡上直接纠错 / 重新派活 / 取消，或打开执行会话处理。',
     '- 不要编造结果；没看到产物或验证记录就说明尚未验证。',
-    '- 需要用户处理（审批/提问）的任务不会被自动唤醒你；用户问「哪里卡住了」时用 devassistant_task_list 查状态并说明。',
+    '- 需要用户处理（审批/提问）的任务不会自动继续；小助在线且设置开启时会收到一条待处理提醒（不代表任务已结束）。用户问「哪里卡住了」时用 devassistant_task_list 查状态并说明。',
     '- 用户让你取消任务时用 devassistant_task_cancel。',
     '- 重要结论在会话里确认后，用 devassistant_memory 追加到项目记忆（项目角色）或跨项目记忆（全局），并保持简短。',
     '',
@@ -112,5 +113,20 @@ export function buildTaskNotice(tasks) {
     }
   }
   lines.push('请用 devassistant_task_list 核对当前状态，再向用户汇报完成项、产物与失败/待处理项；分「已完成 / 进行中 / 未开始」三类说清楚。');
+  return lines.join('\n');
+}
+
+/**
+ * 0.3.0：执行会话等用户处理（审批 / 提问）时送给 leader 的低优先级通知。
+ * 与任务结束通知分开：只是提醒「有任务卡在等你」，不把 pendingReport 置位，
+ * 因此不会触发 leader 的多余派活；leader 收到后只应告诉用户去哪里点。
+ */
+export function buildPendingNotice(tasks) {
+  const lines = ['[小助待处理通知] 以下任务正在等你处理（审批或回答提问），小助不会自动继续：'];
+  for (const task of tasks) {
+    const what = task.pendingRequestType === 'approval' ? '等待审批' : task.pendingRequestType === 'user_question' ? '等待你回答' : '等待你处理';
+    lines.push(`- 「${task.title}」${what}（taskId: ${task.id}，会话: ${task.workerSessionId ?? '未知'}）`);
+  }
+  lines.push('不要派新任务，也不要替用户做决定；只做一件事：告诉用户在「小助」对话侧的「小助提醒」卡上直接纠错 / 重新派活 / 取消，或打开对应的执行会话处理。');
   return lines.join('\n');
 }

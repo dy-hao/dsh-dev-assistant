@@ -40,6 +40,8 @@
       const React = require('react');
       const h = React.createElement;
       const { Fragment, useCallback, useEffect, useMemo, useRef, useState } = React;
+      // 测试替身 / 旧宿主可能没有 React.memo；没有时退化成普通组件，行为不变。
+      const memo = typeof React.memo === 'function' ? React.memo : (component) => component;
 
       const API = '/api/devassistant';
       const SCOPE_GLOBAL = { kind: 'global' };
@@ -111,6 +113,58 @@
         return store.get();
       }
 
+      /**
+       * 0.3.0 性能：/snapshot 每 2.5s 轮询一次，Host 每次都回一份新 JSON。
+       * 用深度相等判断「内容没变」时直接复用上一份对象，避免整棵面板树无谓重渲染；
+       * 任务对象也按 id 复用，让 memo 的卡片在别的任务更新时保持安静。
+       */
+      function sameJson(a, b) {
+        if (a === b) return true;
+        if (a === null || b === null || typeof a !== typeof b) return false;
+        if (Array.isArray(a) || Array.isArray(b)) {
+          if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+          for (let index = 0; index < a.length; index += 1) {
+            if (!sameJson(a[index], b[index])) return false;
+          }
+          return true;
+        }
+        if (typeof a === 'object') {
+          const keysA = Object.keys(a);
+          const keysB = Object.keys(b);
+          if (keysA.length !== keysB.length) return false;
+          for (const key of keysA) {
+            if (!Object.prototype.hasOwnProperty.call(b, key) || !sameJson(a[key], b[key])) return false;
+          }
+          return true;
+        }
+        return false;
+      }
+
+      function stabilizeSnapshot(previous, next) {
+        if (!previous || !next || typeof previous !== 'object' || typeof next !== 'object') return next;
+        if (sameJson(previous, next)) return previous;
+        const out = { ...next };
+        for (const key of Object.keys(next)) {
+          if (key === 'tasks' && Array.isArray(previous.tasks) && Array.isArray(next.tasks)) {
+            const oldById = new Map(previous.tasks.map((task) => [String(task?.id ?? ''), task]));
+            let reusedAll = previous.tasks.length === next.tasks.length;
+            out.tasks = next.tasks.map((task, index) => {
+              const old = oldById.get(String(task?.id ?? ''));
+              if (old && sameJson(old, task)) {
+                if (previous.tasks[index] !== old) reusedAll = false;
+                return old;
+              }
+              reusedAll = false;
+              return task;
+            });
+            if (reusedAll) out.tasks = previous.tasks;
+          } else if (sameJson(previous[key], next[key])) {
+            out[key] = previous[key];
+          }
+        }
+        return out;
+      }
+
       const store = createStore({
         scope: SCOPE_GLOBAL,
         snapshot: null,
@@ -125,6 +179,8 @@
         sideSession: null,
         /** 右栏是否已请求展开 */
         rightbarOpen: false,
+        /** 0.3.1：小助面板内文件预览（不依赖 sidebarRight 的 on-screen 会话） */
+        filePreview: null,
         /** 小窗：{ open, draft, busy, error } */
         mini: { open: false, draft: '', busy: false, error: '' },
         /** 0.2.5：全局 / 项目两套入口是否开启（隐藏开关）。null = 还没读到设置，按「全开」处理。 */
@@ -132,6 +188,122 @@
       });
 
       const badgeStore = createStore({ unread: 0, running: 0, needsInput: 0, workspaces: [], globalWorkspaceId: null, leaders: { global: null, projects: [] } });
+
+      /* ------------------------------ 小助提醒的「忽略」状态（0.3.0） ------------------------------ */
+
+      /**
+       * 每条提醒的忽略记录都存在 localStorage 里：{ [taskId]: signature }。
+       * signature 表示「这一次的状态 / 事件」；任务状态或事件变化后 signature 不再相同，
+       * 提醒会自动重新出现。忽略只影响提醒卡，不改任务状态、任务板和侧栏计数。
+       */
+      const REMINDER_DISMISS_KEY = 'dsh-dev-assistant.reminders.dismissed';
+
+      function reminderSignature(task) {
+        const status = String(task?.status ?? '');
+        if (status === 'running') {
+          // 进行中任务会在每个 assistant 消息刷新 updatedAt；忽略后不要在每次输出时反复弹回，
+          // 等它变成 needs_input / failed（或重新派发得到新任务）时再提醒。
+          return `running:${String(task?.id ?? '')}:${Number(task?.createdAt) || 0}`;
+        }
+        return [
+          status,
+          Number(task?.updatedAt) || 0,
+          Number(task?.pendingRequests) || 0,
+          String(task?.pendingRequestType ?? ''),
+        ].join(':');
+      }
+
+      function readReminderDismissals() {
+        try {
+          if (typeof localStorage === 'undefined') return {};
+          const raw = localStorage.getItem(REMINDER_DISMISS_KEY);
+          if (!raw) return {};
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+          const out = {};
+          for (const [taskId, signature] of Object.entries(parsed)) {
+            if (typeof taskId === 'string' && taskId && typeof signature === 'string' && signature) {
+              out[taskId] = signature;
+            }
+          }
+          return out;
+        } catch {
+          return {};
+        }
+      }
+
+      function persistReminderDismissals(dismissed) {
+        try {
+          if (typeof localStorage === 'undefined') return;
+          localStorage.setItem(REMINDER_DISMISS_KEY, JSON.stringify(dismissed));
+        } catch {
+          /* 隐私模式 / 配额满时退回内存态 */
+        }
+      }
+
+      const reminderDismissStore = createStore({ dismissed: readReminderDismissals() });
+
+      function dismissReminder(task) {
+        const taskId = String(task?.id ?? '');
+        if (!taskId) return;
+        const next = { ...(reminderDismissStore.get().dismissed ?? {}), [taskId]: reminderSignature(task) };
+        reminderDismissStore.set({ dismissed: next });
+        persistReminderDismissals(next);
+      }
+
+      function dismissAllReminders(tasks) {
+        const list = Array.isArray(tasks) ? tasks : [];
+        const next = { ...(reminderDismissStore.get().dismissed ?? {}) };
+        let changed = false;
+        for (const task of list) {
+          const taskId = String(task?.id ?? '');
+          if (!taskId) continue;
+          next[taskId] = reminderSignature(task);
+          changed = true;
+        }
+        if (!changed) return;
+        reminderDismissStore.set({ dismissed: next });
+        persistReminderDismissals(next);
+      }
+
+      /**
+       * 任务状态 / 事件变了以后，旧签名就不再代表当前这次提醒；丢掉该任务的旧忽略记录，
+       * 让变化后的提醒重新出现（也避免 localStorage 里长期堆积过期条目）。
+       * 只清理本次快照里看得到的任务；其它范围的任务记录保留。
+       */
+      function pruneReminderDismissals(tasks) {
+        const list = Array.isArray(tasks) ? tasks : [];
+        if (!list.length) return;
+        const byId = new Map(list.map((task) => [String(task?.id ?? ''), task]));
+        const current = reminderDismissStore.get().dismissed ?? {};
+        const next = { ...current };
+        let changed = false;
+        for (const [taskId, signature] of Object.entries(current)) {
+          const task = byId.get(taskId);
+          if (task && reminderSignature(task) !== signature) {
+            delete next[taskId];
+            changed = true;
+          }
+        }
+        if (!changed) return;
+        reminderDismissStore.set({ dismissed: next });
+        persistReminderDismissals(next);
+      }
+
+      /** 0.3.0：提醒卡总开关（设置项 showReminders，写 Host settings 并立即反映到当前快照）。 */
+      async function setRemindersEnabled(enabled) {
+        try {
+          const data = await api('/settings', { patch: { showReminders: enabled === true } });
+          const snapshot = store.get().snapshot;
+          if (snapshot) {
+            const settings = { ...(snapshot.settings ?? {}), showReminders: enabled === true, ...(data?.settings ?? {}) };
+            store.set({ snapshot: { ...snapshot, settings } });
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      }
 
       let ctxRef = null;
 
@@ -158,7 +330,8 @@
       }
 
       function applyRanges(ranges) {
-        store.set({ ranges });
+        // 只有真正变化时才写 store，避免每次轮询都额外触发一次全量重渲染。
+        if (!sameJson(store.get().ranges, ranges)) store.set({ ranges });
         applyEntryVisibility();
         // 插件列表图标开关：关掉时立刻还原宿主图标，打开时重新上机器人图标。
         markPluginListDom();
@@ -446,6 +619,7 @@
           return;
         }
         // 0.2.9：切范围时同时收起右侧会话视图，避免把上一个范围的任务会话留在右边。
+        closeFilePreview();
         store.set({ scope: next, snapshot: null, error: '', activeTask: null, sideSession: null });
         if (panelIsActive()) writePanelPin();
         void panelData.load();
@@ -457,6 +631,8 @@
         refs: 0,
         onVisible: null,
         lastLoadedAt: 0,
+        /** 连续轮询失败次数：只把持续失败呈现成提示，单次抖动不闪提示条。 */
+        failures: 0,
         async load() {
           const token = ++this.seq;
           const scope = store.get().scope;
@@ -464,20 +640,45 @@
             const snapshot = await api('/snapshot', { scope });
             if (token !== this.seq || !sameScope(store.get().scope, scope)) return;
             this.lastLoadedAt = Date.now();
-            const workspaces = Array.isArray(snapshot.workspaces) ? snapshot.workspaces : badgeStore.get().workspaces;
-            badgeStore.set({
+            this.failures = 0;
+            const current = store.get();
+            const nextSnapshot = stabilizeSnapshot(current.snapshot, snapshot);
+            const badge = badgeStore.get();
+            const workspaces = Array.isArray(snapshot.workspaces) ? snapshot.workspaces : badge.workspaces;
+            const nextBadge = {
               workspaces,
-              globalWorkspaceId: snapshot.globalWorkspaceId ?? badgeStore.get().globalWorkspaceId,
-              leaders: snapshot.leaders ?? badgeStore.get().leaders,
+              globalWorkspaceId: snapshot.globalWorkspaceId ?? badge.globalWorkspaceId,
+              leaders: snapshot.leaders ?? badge.leaders,
               running: snapshot.counts?.running ?? 0,
               needsInput: snapshot.counts?.needsInput ?? 0,
-            });
-            store.set({ snapshot, error: '' });
-            if (snapshot.settings) applyRanges(rangesOf(snapshot.settings));
-            else applyEntryVisibility();
+            };
+            const badgeChanged = Object.keys(nextBadge).some((key) => !sameJson(badge[key], nextBadge[key]));
+            const entryVisibilityChanged =
+              !sameJson(badge.workspaces, nextBadge.workspaces) ||
+              !sameJson(badge.globalWorkspaceId, nextBadge.globalWorkspaceId) ||
+              !sameJson(badge.leaders, nextBadge.leaders);
+            if (badgeChanged) badgeStore.set(nextBadge);
+            pruneReminderDismissals(nextSnapshot.tasks);
+            // 快照内容没变时不要整包写 store：否则面板 / 原生对话每 2.5s 都会白重渲染。
+            const patch = {};
+            if (nextSnapshot !== current.snapshot) patch.snapshot = nextSnapshot;
+            if (current.error) patch.error = '';
+            if (Object.keys(patch).length) store.set(patch);
+            if (snapshot.settings) {
+              const ranges = rangesOf(snapshot.settings);
+              if (!sameJson(store.get().ranges, ranges)) applyRanges(ranges);
+              else if (entryVisibilityChanged) applyEntryVisibility();
+            } else {
+              applyEntryVisibility();
+            }
           } catch (error) {
             if (token !== this.seq) return;
-            store.set({ error: String(error?.message ?? error) });
+            this.failures += 1;
+            const message = String(error?.message ?? error);
+            // 已有快照时，单次请求失败保持旧画面；连续失败才提示，避免提示条闪现又消失。
+            if ((!store.get().snapshot || this.failures >= 2) && store.get().error !== message) {
+              store.set({ error: message });
+            }
           }
         },
         start() {
@@ -510,14 +711,17 @@
         async refresh() {
           try {
             const badge = await api('/badge', {});
-            badgeStore.set({
+            const current = badgeStore.get();
+            const next = {
               unread: Number(badge.unread) || 0,
               running: Number(badge.running) || 0,
               needsInput: Number(badge.needsInput) || 0,
-              workspaces: Array.isArray(badge.workspaces) ? badge.workspaces : badgeStore.get().workspaces,
-              globalWorkspaceId: badge.globalWorkspaceId ?? badgeStore.get().globalWorkspaceId,
-              leaders: badge.leaders ?? badgeStore.get().leaders,
-            });
+              workspaces: Array.isArray(badge.workspaces) ? badge.workspaces : current.workspaces,
+              globalWorkspaceId: badge.globalWorkspaceId ?? current.globalWorkspaceId,
+              leaders: badge.leaders ?? current.leaders,
+            };
+            // 数字没变时不要写 store，侧栏入口不必每 5s 重渲染一次。
+            if (Object.keys(next).some((key) => !sameJson(current[key], next[key]))) badgeStore.set(next);
             // 工作区行（尤其全局 home 工作区）会随宿主重绘，重新标记隐藏状态
             applyEntryVisibility();
           } catch {
@@ -565,6 +769,351 @@
         } catch {
           return null;
         }
+      }
+
+      /* ------------------------------ 小助面板内文件预览（0.3.1） ------------------------------ */
+
+      /**
+       * 0.3.1：DSH 的聊天文件打开（markdown 文件链接、工具行号、present 产出卡片、
+       * @ 文件提及）最终都调用 `conversation.view` 注入的 `openFile`，它转发到
+       * `ctx.sidebarRight.openResource`。但 ui-sidebar-right 只在主面板为会话视图
+       * （activePanelId === null）时才把 on-screen Session 设为当前会话；小助面板
+       * 激活时该值为 undefined，openResource 会抛
+       * `sidebarRight: no session surface is mounted`，被 ChatView 当成文件打开失败。
+       *
+       * 原生右栏在小助面板激活时本身也是隐藏的，所以这里在面板激活期间接管文件
+       * 打开：用 DSH 自己的 remote.workspaceFiles 读取文件，在插件面板内弹层预览，
+       * 保留目标行号；普通会话视图下仍调用原来的 openResource，不改变 DSH 行为。
+       */
+      const FILE_RESOURCE_PREFIX = 'dsh-resource://file/';
+      const FILE_PREVIEW_LINE_LIMIT = 200;
+      const FILE_PREVIEW_LINE_LEAD = 20;
+      const FILE_PREVIEW_IMAGE_TYPES = {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        webp: 'image/webp',
+        bmp: 'image/bmp',
+        svg: 'image/svg+xml',
+        ico: 'image/x-icon',
+        avif: 'image/avif',
+      };
+      /** 0.3.1：面板内文件预览的异步请求序号；关闭/重开/切面板后丢弃迟到的结果。 */
+      let filePreviewSeq = 0;
+      /** 0.3.1：图片预览的 Blob URL，关闭/替换时释放。 */
+      let filePreviewObjectUrl = '';
+      /** 0.3.1：sidebarRight.openResource 包装的清理函数与延迟安装重试。 */
+      let sidebarFallbackCleanup = null;
+      let sidebarFallbackRetry = 0;
+      let sidebarFallbackAttempts = 0;
+
+      /**
+       * 解析 `dsh-resource://file/...`：与 dsh-client-ui-chat / sidebar-documentpreview
+       * 的 fileAddressFor / parseFileAddress 保持相同的 session/absolute 语法。
+       * 地址里的路径段是 URI 编码的（空格、中文、#? 等），这里还原后交给 Host。
+       */
+      function parseFileResourceAddress(address) {
+        try {
+          const text = String(address ?? '');
+          if (!text.startsWith(FILE_RESOURCE_PREFIX)) return null;
+          const end = text.search(/[?#]/);
+          const raw = text.slice(FILE_RESOURCE_PREFIX.length, end === -1 ? undefined : end);
+          const [scope, ...rest] = raw.split('/');
+          if (scope === 'session') {
+            const [id, ...segments] = rest;
+            if (!id || segments.length === 0) return null;
+            return {
+              scope,
+              sessionId: decodeURIComponent(id),
+              path: segments.map(decodeURIComponent).join('/'),
+            };
+          }
+          if (scope === 'absolute') {
+            const unc = rest[0] === '' && rest.length > 1;
+            const segments = (unc ? rest.slice(1) : rest).map(decodeURIComponent);
+            if (segments.length === 0 || segments[0] === '') return null;
+            if (unc) return { scope, path: `//${segments.join('/')}` };
+            return { scope, path: /^[A-Za-z]:$/.test(segments[0]) ? segments.join('/') : `/${segments.join('/')}` };
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      }
+
+      function filePreviewKind(path) {
+        const normalized = String(path ?? '').replace(/\\/g, '/').toLowerCase();
+        const slash = normalized.lastIndexOf('/');
+        const name = slash === -1 ? normalized : normalized.slice(slash + 1);
+        const dot = name.lastIndexOf('.');
+        const extension = dot === -1 ? '' : name.slice(dot + 1);
+        const mime = FILE_PREVIEW_IMAGE_TYPES[extension];
+        return mime ? { kind: 'image', mime } : { kind: 'text' };
+      }
+
+      function filePreviewName(path) {
+        const normalized = String(path ?? '').replace(/\\/g, '/');
+        const name = normalized.slice(normalized.lastIndexOf('/') + 1);
+        return name || normalized || tri('文件', 'File');
+      }
+
+      function previewLineOf(options) {
+        const raw = options?.params?.line ?? options?.line;
+        const value = Number(raw);
+        return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+      }
+
+      /** 把底层错误翻成用户可读的中英提示；不把 sidebarRight 内部异常直接展示给用户。 */
+      function previewErrorText(error, path) {
+        const label = `「${path}」`;
+        const raw = `${String(error?.code ?? '')} ${String(error?.message ?? error ?? '')}`.toLowerCase();
+        if (/preview-blob-unavailable/.test(raw)) {
+          return tri(`无法在面板内预览${label}：当前 DSH 不支持本地图片预览。可切到普通会话后再打开。`, `Could not preview ${label} in this panel: this DSH build cannot show local images here. Switch to a normal conversation and open it there.`);
+        }
+        if (/session-unavailable/.test(raw)) {
+          return tri(`无法打开文件${label}：没有找到所属会话。`, `Could not open ${label}: its session is not available.`);
+        }
+        if (/workspacefiles-unavailable|image-preview-unavailable/.test(raw)) {
+          return tri(`当前 DSH 版本没有提供文件读取能力，无法打开文件${label}。可切到普通会话后再打开。`, `This DSH build does not expose file reads, so ${label} cannot be opened here. Switch to a normal conversation and open it there.`);
+        }
+        if (/enoent|not found|no such file|not-found/.test(raw)) {
+          return tri(`找不到文件${label}。请确认文件是否仍然存在。`, `File ${label} was not found. Check that it still exists.`);
+        }
+        if (/not-text|nul bytes|binary|utf-8|utf8/.test(raw)) {
+          return tri(`${label} 不是可预览的文本文件（例如图片、PDF 或二进制文件）。可切到普通会话后再打开。`, `${label} is not a text file that can be previewed here (for example an image, PDF, or binary file). Switch to a normal conversation and open it there.`);
+        }
+        if (/too-large|exceeds|too big/.test(raw)) {
+          return tri(`${label} 太大，无法在这里预览。可切到普通会话后再打开。`, `${label} is too large to preview here. Switch to a normal conversation and open it there.`);
+        }
+        if (/eacces|eperm|permission denied|access denied/.test(raw)) {
+          return tri(`没有读取${label}的权限。`, `You do not have permission to read ${label}.`);
+        }
+        if (/unsupported-address|unknown-workspace|requires a dsh-resource/.test(raw)) {
+          return tri(`无法识别文件链接${label}。`, `The file address ${label} is not recognized.`);
+        }
+        return tri(`无法打开文件${label}。请确认文件仍然存在且可读取。`, `Could not open ${label}. Check that the file exists and is readable.`);
+      }
+
+      function revokeFilePreviewUrl() {
+        if (!filePreviewObjectUrl) return;
+        try {
+          URL.revokeObjectURL(filePreviewObjectUrl);
+        } catch {
+          /* ignore */
+        }
+        filePreviewObjectUrl = '';
+      }
+
+      function closeFilePreview() {
+        filePreviewSeq += 1;
+        revokeFilePreviewUrl();
+        if (store.get().filePreview) store.set({ filePreview: null });
+      }
+
+      function previewObjectUrl(bytes, mime) {
+        try {
+          if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+            return {
+              url,
+              revoke() {
+                try {
+                  URL.revokeObjectURL(url);
+                } catch {
+                  /* ignore */
+                }
+              },
+            };
+          }
+        } catch {
+          /* fall through to the readable failure below */
+        }
+        throw new Error('preview-blob-unavailable');
+      }
+
+      /**
+       * 打开插件内文件预览。同步返回，不向 ChatView 抛错；读取失败写进 filePreview.error。
+       * 路径来自文件地址，行号来自 ChatView 传下来的 options.params.line。
+       */
+      function openPanelFilePreview(address, options) {
+        const parsed = parseFileResourceAddress(address);
+        const line = previewLineOf(options);
+        const token = ++filePreviewSeq;
+        revokeFilePreviewUrl();
+        if (!parsed) {
+          store.set({
+            filePreview: {
+              id: token,
+              status: 'error',
+              address: String(address ?? ''),
+              path: String(address ?? ''),
+              line,
+              error: previewErrorText(new Error('unsupported-address'), String(address ?? '')),
+            },
+          });
+          return;
+        }
+        const path = parsed.path;
+        const sessionId = parsed.sessionId || String(store.get().snapshot?.leader?.sessionId ?? '');
+        const preview = {
+          id: token,
+          status: 'loading',
+          kind: filePreviewKind(path).kind,
+          address: String(address ?? ''),
+          sessionId,
+          path,
+          line,
+        };
+        store.set({ filePreview: preview });
+        void loadPanelFilePreview(preview);
+      }
+
+      async function loadPanelFilePreview(preview) {
+        try {
+          if (!preview.sessionId) throw new Error('session-unavailable');
+          const remote = getService('remote');
+          const files = remote?.workspaceFiles;
+          if (!files || (typeof files.read !== 'function' && typeof files.readBytes !== 'function')) {
+            throw new Error('workspaceFiles-unavailable');
+          }
+          const kind = filePreviewKind(preview.path);
+          if (kind.kind === 'image') {
+            if (typeof files.readBytes !== 'function') throw new Error('image-preview-unavailable');
+            const result = await files.readBytes(preview.sessionId, preview.path, {}, undefined);
+            if (preview.id !== filePreviewSeq) return;
+            const urlInfo = previewObjectUrl(result?.data, kind.mime);
+            if (preview.id !== filePreviewSeq) {
+              urlInfo.revoke();
+              return;
+            }
+            filePreviewObjectUrl = urlInfo.url;
+            store.set({
+              filePreview: {
+                ...preview,
+                status: 'ready',
+                kind: 'image',
+                imageUrl: urlInfo.url,
+                bytes: Number.isFinite(Number(result?.bytes)) ? Number(result.bytes) : undefined,
+              },
+            });
+            return;
+          }
+          if (typeof files.read !== 'function') throw new Error('workspaceFiles-unavailable');
+          const offset = preview.line ? Math.max(1, preview.line - FILE_PREVIEW_LINE_LEAD) : 1;
+          const page = await files.read(
+            preview.sessionId,
+            preview.path,
+            { offset, limit: FILE_PREVIEW_LINE_LIMIT },
+            undefined,
+          );
+          if (preview.id !== filePreviewSeq) return;
+          const text = String(page?.text ?? '');
+          const pageOffset = Number(page?.offset);
+          const pageLines = Number(page?.lines);
+          store.set({
+            filePreview: {
+              ...preview,
+              status: 'ready',
+              kind: 'text',
+              offset: Number.isFinite(pageOffset) && pageOffset > 0 ? pageOffset : offset,
+              content: text,
+              lineCount: Number.isFinite(pageLines) && pageLines >= 0 ? pageLines : text.split('\n').length,
+              eof: page?.eof !== false,
+              bytes: Number.isFinite(Number(page?.bytes)) ? Number(page.bytes) : undefined,
+            },
+          });
+        } catch (error) {
+          if (preview.id !== filePreviewSeq) return;
+          // 读取失败只写可读提示；不把原始错误抛给 ChatView。
+          store.set({ filePreview: { ...preview, status: 'error', error: previewErrorText(error, preview.path) } });
+        }
+      }
+
+      /**
+       * 只包装 sidebarRight.openResource（服务对象上的公共导航入口）。
+       * - 小助面板激活期间：文件地址由插件内预览接管，避免 on-screen 会话为
+       *   undefined 时的 require() 抛错，也避开原生右栏在该面板下被隐藏。
+       * - 普通会话视图：原样调用原方法，不改变 DSH 原生文件预览。
+       * 安装是幂等的；HMR 重新 apply 时会识别并绕过旧包装，卸载时恢复原方法。
+       */
+      function ensureSidebarFileOpenFallback() {
+        if (sidebarFallbackCleanup) return true;
+        const rightbar = getService('sidebarRight');
+        if (!rightbar) {
+          // 服务尚未就绪：短重试，等 sidebar-right 插件提供出来。
+          if (
+            sidebarFallbackAttempts < 40 &&
+            !sidebarFallbackRetry &&
+            typeof setTimeout === 'function'
+          ) {
+            sidebarFallbackAttempts += 1;
+            sidebarFallbackRetry = setTimeout(() => {
+              sidebarFallbackRetry = 0;
+              ensureSidebarFileOpenFallback();
+            }, 250);
+          }
+          return false;
+        }
+        // 服务在但没这个方法：当前 DSH 版本没有该 API，不重试，保持旧行为。
+        if (typeof rightbar.openResource !== 'function') return false;
+        const current = rightbar.openResource;
+        const original = current?.__devassistantOriginalOpenResource ?? current;
+        const fallback = function devassistantOpenResource(address, options) {
+          if (panelIsActive() && typeof address === 'string' && address.startsWith(FILE_RESOURCE_PREFIX)) {
+            try {
+              openPanelFilePreview(address, options);
+            } catch (error) {
+              console.warn('[devassistant] 面板内打开文件失败', error);
+              store.set({
+                filePreview: {
+                  id: ++filePreviewSeq,
+                  status: 'error',
+                  address,
+                  path: address,
+                  line: previewLineOf(options),
+                  error: previewErrorText(error, address),
+                },
+              });
+            }
+            return;
+          }
+          return original.call(this, address, options);
+        };
+        try {
+          Object.defineProperty(fallback, '__devassistantOriginalOpenResource', {
+            value: original,
+            configurable: true,
+          });
+        } catch {
+          fallback.__devassistantOriginalOpenResource = original;
+        }
+        try {
+          rightbar.openResource = fallback;
+        } catch (error) {
+          console.warn('[devassistant] 无法包装 sidebarRight.openResource', error);
+          return false;
+        }
+        sidebarFallbackCleanup = () => {
+          try {
+            if (rightbar.openResource === fallback) rightbar.openResource = original;
+          } catch {
+            /* ignore */
+          }
+        };
+        return true;
+      }
+
+      function disposeSidebarFileOpenFallback() {
+        if (sidebarFallbackRetry) clearTimeout(sidebarFallbackRetry);
+        sidebarFallbackRetry = 0;
+        sidebarFallbackAttempts = 0;
+        try {
+          sidebarFallbackCleanup?.();
+        } catch {
+          /* ignore */
+        }
+        sidebarFallbackCleanup = null;
       }
 
       /* ------------------------------ 主面板驻留（0.2.9） ------------------------------ */
@@ -675,10 +1224,16 @@
             } catch {
               return;
             }
-            if (active === VIEW_ID) writePanelPin();
-            else if (last === VIEW_ID && active !== VIEW_ID && mainPanelRegistered()) {
-              // 用户自己切到了别的面板/会话：不再强行拉回小助。
-              clearPanelPin();
+            if (active === VIEW_ID) {
+              writePanelPin();
+              ensureSidebarFileOpenFallback();
+            } else {
+              // 离开小助时收起面板内文件预览，回到普通会话后文件打开仍走 DSH 原生右栏。
+              closeFilePreview();
+              if (last === VIEW_ID && active !== VIEW_ID && mainPanelRegistered()) {
+                // 用户自己切到了别的面板/会话：不再强行拉回小助。
+                clearPanelPin();
+              }
             }
             last = active;
           });
@@ -848,6 +1403,59 @@
       }
       const runtimeTasks = { touchRefresh: () => { void panelData.load(); } };
 
+      /**
+       * 0.3.0：任务卡 / 右栏的操作统一走这里（/api/devassistant/task）。
+       * action: cancel | rework | redispatch | hide | unhide
+       * 返回接口响应对象，失败时抛错由调用方显示。
+       */
+      function taskActionLabel(action) {
+        if (action === 'cancel') return tri('取消任务', 'Cancel task');
+        if (action === 'rework') return tri('纠错 / 返工', 'Fix / rework');
+        if (action === 'redispatch') return tri('重新派活', 'Re-dispatch');
+        if (action === 'hide') return tri('隐藏', 'Hide');
+        if (action === 'unhide') return tri('取消隐藏', 'Unhide');
+        return String(action || '');
+      }
+
+      /**
+       * 旧版 Host 只认 cancel，会回「action 目前只支持 cancel」；这通常意味着
+       * DSH Desktop 仍在运行旧进程（Host 模块不随 Client 热重载）。把这种报错
+       * 翻译成用户能照做的提示，而不是让「隐藏」看起来像前端写错了 action。
+       */
+      function describeTaskActionError(action, error) {
+        const raw = String(error?.message ?? error ?? '').trim();
+        const staleHost =
+          /action\s*目前只支持\s*cancel/i.test(raw) ||
+          /only\s+supports?\s+cancel/i.test(raw) ||
+          /^HTTP\s+(404|405)\b/i.test(raw);
+        if (staleHost) {
+          const hint = tri(
+            `「${taskActionLabel(action)}」没有生效：当前 DSH 仍在运行旧版小助宿主（只支持 cancel）。请完全退出并重启 DSH Desktop，让宿主加载新的路由后再试。`,
+            `"${taskActionLabel(action)}" did not run: DSH is still running an older Dev Assistant host (cancel only). Fully quit and restart DSH Desktop so it loads the new routes, then try again.`,
+          );
+          const wrapped = new Error(raw ? `${hint} [${raw}]` : hint);
+          if (error && typeof error === 'object') wrapped.cause = error;
+          return wrapped;
+        }
+        if (error instanceof Error) return error;
+        return new Error(raw || tri('任务操作失败', 'Task action failed'));
+      }
+
+      async function runTaskAction(taskId, action, extra = {}) {
+        let result;
+        try {
+          result = await api('/task', { taskId, action, ...extra });
+        } catch (error) {
+          throw describeTaskActionError(action, error);
+        }
+        try {
+          runtimeTasks.touchRefresh();
+        } catch {
+          /* ignore */
+        }
+        return result;
+      }
+
       /** 右栏当前任务 = 右栏自己渲染另一个会话的内容，而不是切中间主会话。 */
       function openTaskInRightbar(task) {
         if (!task?.workerSessionId) return;
@@ -870,8 +1478,12 @@
       let captureDisposer = null;
 
       function interceptEnabled() {
+        // 0.3.0：旧的 interceptWorkspaceClicks 已并入 projectScopeEnabled（点击项目文件夹进入项目助理）；
+        // 两者都缺省时默认开启，旧配置里显式关掉任意一个都按关闭处理。
         const settings = store.get().snapshot?.settings;
-        return settings ? settings.interceptWorkspaceClicks !== false : true;
+        if (!settings) return true;
+        if (settings.projectScopeEnabled === false) return false;
+        return settings.interceptWorkspaceClicks !== false;
       }
 
       function onDocumentClick(event) {
@@ -1086,7 +1698,72 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
 
 .devassistant-entry-icon { position: relative; display:inline-flex; align-items:center; justify-content:center; }
 .devassistant-entry-icon.is-active { color: var(--devassistant-accent); }
-.devassistant-dot { position:absolute; top:-2px; right:-3px; width:7px; height:7px; border-radius:50%; background: var(--devassistant-error); box-shadow:0 0 0 2px var(--devassistant-sidebar-bg); }
+.devassistant-dot { position:absolute; top:-2px; right:-3px; min-width:7px; height:7px; border-radius:999px; background: var(--devassistant-error); box-shadow:0 0 0 2px var(--devassistant-sidebar-bg); box-sizing:border-box; }
+/* 0.3.0：有任务「等你处理」时，侧栏红点换成醒目的琥珀色徽标并带数字，与普通未读区分开。 */
+.devassistant-dot.is-needs { min-width:14px; height:14px; top:-5px; right:-6px; padding:0 3px; display:flex; align-items:center; justify-content:center; font-size:9px; font-weight:700; line-height:1; color:#fff; background: var(--devassistant-warn); }
+/* 0.3.0：任务进入「等你处理」时任务卡/右栏顶部的醒目提示条 */
+.devassistant-needs-banner { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:11.5px; line-height:1.5; padding:6px 8px; border-radius:8px; border:1px solid color-mix(in srgb, var(--devassistant-warn) 45%, transparent); background: var(--devassistant-warn-bg); color: var(--devassistant-label); }
+.devassistant-needs-banner .devassistant-btn { margin-left:auto; }
+/* 0.3.0：任务板状态分组与计数 */
+.devassistant-board-counts { display:flex; flex-wrap:wrap; gap:4px; padding:8px 10px 2px; }
+.devassistant-board-count { font-size:10.5px; padding:2px 7px; border-radius:999px; border:1px solid var(--devassistant-border); color: var(--devassistant-label-2); background: var(--devassistant-card); white-space:nowrap; }
+.devassistant-board-count.is-needs { border-color: color-mix(in srgb, var(--devassistant-warn) 45%, transparent); background: var(--devassistant-warn-bg); color: var(--devassistant-label); font-weight:600; }
+.devassistant-board-section { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
+.devassistant-board-section-title { display:flex; align-items:center; gap:6px; font-size:11px; font-weight:600; color: var(--devassistant-label-2); margin:2px 2px 0; letter-spacing:.2px; }
+.devassistant-board-count-badge { font-weight:600; font-size:10.5px; color: var(--devassistant-label-2); }
+.devassistant-board-section.is-needs .devassistant-board-section-title { color: var(--devassistant-label); }
+.devassistant-card-actions .devassistant-input { flex:1 1 100%; min-height:32px; font-size:12px; padding:6px 8px; }
+.devassistant-card-actions .devassistant-action-error { flex:1 1 100%; font-size:11px; }
+/* 0.3.0：主面板头部的计数在有待处理任务时可点击，打开最近一个等你处理的任务 */
+.devassistant-header-counts { border:none; background:transparent; padding:2px 4px; border-radius:6px; font:inherit; font-size:11px; color:var(--devassistant-label-2); cursor:pointer; }
+.devassistant-header-counts:hover { background: var(--devassistant-hover); color: var(--devassistant-label); }
+/* 0.3.0：小助提醒（对话侧 / 右栏）—— 安静的通知，不是操作面板。
+   中性底色 + 细分隔线；每条只有状态小圆点、标题、一行原因与弱化时间。
+   默认折叠，操作收在详情里；每条可忽略，整块可关闭，避免长期占位。 */
+.devassistant-reminders { flex:0 0 auto; max-height:34%; overflow-y:auto; display:flex; flex-direction:column; gap:0; padding:9px 16px 8px; border-bottom:1px solid var(--devassistant-border); background: transparent; }
+.devassistant-reminders-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:0 2px 4px; font-size:11px; color: var(--devassistant-label-3); }
+.devassistant-reminders-title { font-weight:600; font-size:11px; letter-spacing:.03em; color: var(--devassistant-label-2); }
+.devassistant-reminders-summary { font-size:10.5px; color: var(--devassistant-label-3); }
+.devassistant-reminders-head .devassistant-spacer { flex:1 1 auto; }
+.devassistant-reminders-action { border:none; background:transparent; padding:2px 6px; border-radius:6px; font:inherit; font-size:10.5px; line-height:1.4; color:var(--devassistant-label-3); cursor:pointer; white-space:nowrap; opacity:.82; transition: background .12s ease, color .12s ease, opacity .12s ease; }
+.devassistant-reminders-action:hover { background: var(--devassistant-hover); color:var(--devassistant-label-2); opacity:1; }
+.devassistant-reminders-action:focus-visible { outline:1px solid var(--devassistant-border-strong); outline-offset:1px; }
+.devassistant-reminders-group { display:flex; flex-direction:column; gap:0; }
+.devassistant-reminders-group-title { display:flex; align-items:center; gap:8px; margin:5px 2px 1px; font-size:10px; line-height:1.5; color: var(--devassistant-label-3); }
+.devassistant-reminders-group-title::after { content:""; flex:1 1 auto; height:1px; background: color-mix(in srgb, var(--devassistant-border) 80%, transparent); }
+.devassistant-reminder { border:0; border-bottom:1px solid color-mix(in srgb, var(--devassistant-border) 55%, transparent); border-radius:8px; background:transparent; overflow:visible; transition: background .14s ease; }
+.devassistant-reminder:last-child { border-bottom-color: transparent; }
+.devassistant-reminder:hover { background: color-mix(in srgb, var(--devassistant-hover) 65%, transparent); }
+.devassistant-reminder-row { display:flex; align-items:flex-start; gap:2px; min-width:0; }
+.devassistant-reminder-details { flex:1 1 auto; min-width:0; }
+.devassistant-reminder-summary { display:flex; align-items:center; gap:7px; min-width:0; padding:6px 2px 6px 4px; cursor:pointer; font-size:12px; list-style:none; }
+.devassistant-reminder-summary::-webkit-details-marker { display:none; }
+.devassistant-reminder-summary:focus-visible { outline:1px solid var(--devassistant-border-strong); outline-offset:-2px; border-radius:6px; }
+.devassistant-reminder-dot { width:6px; height:6px; flex:none; }
+.devassistant-reminder-title { flex:1 1 auto; min-width:0; font-weight:500; color: var(--devassistant-label); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.devassistant-reminder-reason { flex:0 1 auto; min-width:0; max-width:46%; font-size:10.5px; color: var(--devassistant-label-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.devassistant-reminder-time { flex:none; font-size:10px; color: var(--devassistant-label-3); opacity:.72; font-variant-numeric: tabular-nums; white-space:nowrap; }
+.devassistant-reminder-more { flex:none; display:inline-flex; align-items:center; justify-content:center; width:14px; height:14px; font-size:10px; line-height:1; color: var(--devassistant-label-3); opacity:.7; transition: transform .16s ease, color .16s ease, opacity .16s ease; }
+.devassistant-reminder-details[open] .devassistant-reminder-more { transform: rotate(180deg); color: var(--devassistant-label-2); opacity:1; }
+.devassistant-reminder-dismiss { flex:none; border:none; background:transparent; color:var(--devassistant-label-3); cursor:pointer; font-size:13px; line-height:1; padding:5px 6px; margin-top:1px; border-radius:6px; opacity:.55; transition: background .12s ease, color .12s ease, opacity .12s ease; }
+.devassistant-reminder-dismiss:hover, .devassistant-reminder-dismiss:focus-visible { background: var(--devassistant-hover); color:var(--devassistant-label-2); opacity:1; }
+.devassistant-reminder-body { display:flex; flex-direction:column; gap:7px; padding:1px 6px 9px 21px; }
+.devassistant-reminder-details[open] > .devassistant-reminder-body { animation: devassistant-reminder-reveal .16s ease-out; }
+@keyframes devassistant-reminder-reveal { from { opacity:0; transform: translateY(-2px); } to { opacity:1; transform: none; } }
+.devassistant-reminder-form { display:flex; gap:5px; flex-wrap:wrap; align-items:center; }
+.devassistant-reminder-input { flex:1 1 140px; min-width:0; min-height:28px; font:inherit; font-size:11.5px; padding:5px 7px; border-radius:8px; border:1px solid var(--devassistant-border-strong); background: var(--devassistant-card); color:inherit; box-sizing:border-box; }
+.devassistant-reminder-input:focus { border-color: var(--devassistant-accent); outline:none; }
+.devassistant-reminder-actions { display:flex; gap:5px; flex-wrap:wrap; align-items:center; }
+/* 右栏工作台自己已有内边距，提醒区与外层内容对齐，避免再缩进一圈。 */
+.devassistant-wb > .devassistant-reminders { padding:0 0 2px; max-height:none; overflow:visible; }
+.devassistant-card-meta-row { display:flex; align-items:center; gap:6px; justify-content:space-between; }
+.devassistant-card-mini-action { border:none; background:transparent; padding:0; margin-left:auto; font:inherit; font-size:10px; color:var(--devassistant-label-2); cursor:pointer; white-space:nowrap; }
+.devassistant-card-mini-action:hover { color: var(--devassistant-label); text-decoration:underline; }
+/* 0.3.0：右栏工作台标题与最近任务行的待处理标识 */
+.devassistant-wb-title-needs { color: var(--devassistant-warn); font-weight:600; }
+.devassistant-wb > .devassistant-needs-banner { margin:0; }
+.devassistant-taskrow.is-needs { background: var(--devassistant-warn-bg); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--devassistant-warn) 35%, transparent); }
+.devassistant-taskrow-needs { flex:none; font-size:10px; font-weight:600; padding:1px 6px; border-radius:999px; border:1px solid color-mix(in srgb, var(--devassistant-warn) 45%, transparent); background: var(--devassistant-card); color: var(--devassistant-label); white-space:nowrap; }
 
 /* 浮动工牌 (中间会话顶部) */
 .devassistant-badge-seat { position: sticky; top: 0; z-index: 6; display:flex; justify-content:center; pointer-events:none; padding: 8px 12px 4px; }
@@ -1303,8 +1980,31 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
 [data-slot="conversation.session.header.utilities"] .devassistant-badge { padding: 3px 10px 3px 5px; gap: 7px; }
 [data-slot="conversation.session.header.utilities"] .devassistant-badge-name { font-size: 12px; }
 [data-slot="conversation.session.header.utilities"] .devassistant-badge-sub { max-width: 160px; font-size: 10px; }
+/* 小助面板内文件预览（0.3.1）：主面板激活时 DSH 原生右栏隐藏，文件链接改为插件弹层 */
+.devassistant-file-preview-backdrop { position:fixed; inset:0; z-index:2147483000; background:var(--devassistant-mask); display:flex; align-items:center; justify-content:center; padding:24px; box-sizing:border-box; }
+.devassistant-file-preview { width:min(1040px, 100%); height:min(82vh, 860px); display:flex; flex-direction:column; overflow:hidden; border-radius:16px; border:1px solid var(--devassistant-border-strong); background:var(--devassistant-card); color:var(--devassistant-label); box-shadow:var(--devassistant-shadow-prominent); }
+.devassistant-file-preview-head { flex:none; display:flex; align-items:center; gap:10px; padding:10px 14px; border-bottom:1px solid var(--devassistant-border); min-width:0; }
+.devassistant-file-preview-title { flex:none; font-size:13px; font-weight:600; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.devassistant-file-preview-path { flex:1 1 auto; min-width:0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:11.5px; color:var(--devassistant-label-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.devassistant-file-preview-line { flex:none; font-size:11px; padding:2px 8px; border-radius:999px; background:var(--devassistant-business-bg); border:1px solid color-mix(in srgb, var(--devassistant-accent) 30%, transparent); color:var(--devassistant-label); }
+.devassistant-file-preview-close { flex:none; border:none; background:transparent; color:var(--devassistant-label-2); cursor:pointer; font-size:16px; line-height:1; padding:4px 7px; border-radius:7px; }
+.devassistant-file-preview-close:hover { background:var(--devassistant-hover); color:var(--devassistant-label); }
+.devassistant-file-preview-body { flex:1 1 auto; min-height:0; overflow:auto; padding:12px 14px; background:var(--devassistant-bg); }
+.devassistant-file-preview-state { display:flex; align-items:center; gap:8px; padding:20px 4px; font-size:12.5px; line-height:1.6; color:var(--devassistant-label-2); }
+.devassistant-file-preview-image-wrap { display:flex; align-items:center; justify-content:center; min-height:100%; }
+.devassistant-file-preview-image { max-width:100%; max-height:68vh; object-fit:contain; border-radius:8px; }
+.devassistant-file-preview-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; line-height:1.65; min-width:max-content; }
+.devassistant-file-preview-row { display:flex; align-items:flex-start; gap:10px; padding:0 6px; border-radius:5px; }
+.devassistant-file-preview-row.is-target { background:color-mix(in srgb, var(--devassistant-accent) 14%, transparent); box-shadow:inset 2px 0 0 var(--devassistant-accent); }
+.devassistant-file-preview-lineno { flex:none; width:4.5ch; text-align:right; color:var(--devassistant-label-2); opacity:.65; user-select:none; }
+.devassistant-file-preview-code-text { white-space:pre; tab-size:4; }
+.devassistant-file-preview-foot { flex:none; padding:7px 14px; border-top:1px solid var(--devassistant-border); font-size:11px; color:var(--devassistant-label-2); }
+@media (max-width: 720px) {
+  .devassistant-file-preview-backdrop { padding:10px; }
+  .devassistant-file-preview { height:88vh; }
+}
 .devassistant-landing { height: 100%; width: 100%; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 13px; color: var(--devassistant-label-2); }
-@media (prefers-reduced-motion: reduce) { .devassistant-spinner { animation:none; } .devassistant-switch-thumb, .devassistant-switch-track, .devassistant-capsule { transition:none; } }
+@media (prefers-reduced-motion: reduce) { .devassistant-spinner { animation:none; } .devassistant-switch-thumb, .devassistant-switch-track, .devassistant-capsule, .devassistant-reminder, .devassistant-reminders-action, .devassistant-reminder-more, .devassistant-reminder-dismiss { transition:none; } .devassistant-reminder-details[open] > .devassistant-reminder-body { animation:none; } }
 `;
 
       function injectStyles() {
@@ -1450,15 +2150,25 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
           return () => badgeData.stop();
         }, []);
         const size = props?.size ?? 20;
+        const needs = Number(badge.needsInput) || 0;
+        const unread = Number(badge.unread) || 0;
         return h(
           'span',
           {
             className: `devassistant-entry-icon${props?.active ? ' is-active' : ''}`,
             'data-devassistant-entry': '1',
-            title: assistantName(),
+            'data-devassistant-needs-input': needs > 0 ? String(needs) : undefined,
+            title:
+              needs > 0
+                ? tri(`${assistantName()}：有 ${needs} 个任务等你处理`, `${assistantName()}: ${needs} task(s) need you`)
+                : assistantName(),
           },
           h(Icon, { size }),
-          badge.unread > 0 ? h('span', { className: 'devassistant-dot' }) : null,
+          needs > 0
+            ? h('span', { className: 'devassistant-dot is-needs', 'data-devassistant-dot': 'needs' }, needs > 9 ? '9+' : String(needs))
+            : unread > 0
+              ? h('span', { className: 'devassistant-dot', 'data-devassistant-dot': 'unread' })
+              : null,
         );
       }
 
@@ -1718,7 +2428,7 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
         return title;
       }
 
-      function TaskUnderstanding({ task, conversation }) {
+      const TaskUnderstanding = memo(function TaskUnderstanding({ task, conversation }) {
         const text = taskUnderstanding(task, conversation);
         if (!text) return null;
         return h(
@@ -1727,7 +2437,7 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
           h('span', { className: 'devassistant-understanding-label' }, tri('理解', 'Understanding')),
           h('span', { className: 'devassistant-understanding-text' }, text),
         );
-      }
+      });
 
       /** 执行会话的「会话框」卡片；点击与任务卡一样直接打开 worker 会话。 */
       function TaskSessionBox({ task }) {
@@ -1765,18 +2475,22 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
         );
       }
 
-      function TaskRow({ task }) {
+      const TaskRow = memo(function TaskRow({ task }) {
+        const needs = task.status === 'needs_input';
         return h(
           'button',
           {
             type: 'button',
-            className: 'devassistant-taskrow',
+            className: `devassistant-taskrow${needs ? ' is-needs' : ''}`,
             'data-devassistant-taskrow': task.id,
+            'data-devassistant-taskrow-status': task.status || '',
+            'data-devassistant-taskrow-needs': needs ? '1' : undefined,
             onClick: () => openTaskSession(task),
-            title: `${task.title} · ${STATUS_LABEL[task.status] || task.status}`,
+            title: `${task.title} · ${needs ? tri('等你处理，打开执行会话', 'Needs you — open the execution session') : STATUS_LABEL[task.status] || task.status}`,
           },
           h('span', { className: `devassistant-capsule-dot ${statusClass(task.status)}` }),
           h('span', { className: 'devassistant-taskrow-title' }, task.title),
+          needs ? h('span', { className: 'devassistant-taskrow-needs' }, tri('等你处理', 'Needs you')) : null,
           h(
             'span',
             { className: 'devassistant-taskrow-state' },
@@ -1785,7 +2499,7 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
             task.status === 'failed' ? h('span', { className: 'devassistant-error-text' }, '!') : null,
           ),
         );
-      }
+      });
 
       /**
        * 0.2.9：右栏工作台里的任务会话原生聊天。复用主面板同一套
@@ -1870,8 +2584,19 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
       }
 
       function TaskTab({ task, conversation, SessionProvider, renderSlot, useTabInfo, onScreenSessionId }) {
+        // hooks 必须在任何早返回之前调用；task 为空时下面直接返回 null。
+        const [editor, setEditor] = useState('');
+        const [actionError, setActionError] = useState('');
         if (!task) return null;
         const busy = task.status === 'running' || task.status === 'needs_input';
+        const run = async (action, extra) => {
+          setActionError('');
+          try {
+            await runTaskAction(task.id, action, extra);
+          } catch (error) {
+            setActionError(String(error?.message ?? error));
+          }
+        };
         return h(
           'div',
           { className: 'devassistant-tasktab devassistant-root', 'data-devassistant-tasktab': '1' },
@@ -1882,43 +2607,70 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
           ),
           h(
             'div',
-            { className: 'devassistant-tasktab-scroll' },
-            h('div', { className: 'devassistant-tasktab-title' }, task.title),
-            h('div', { className: 'devassistant-tasktab-meta' }, `${STATUS_LABEL[task.status] || task.status}${task.projectTitle ? ` · ${task.projectTitle}` : ''}`),
-            h(TaskUnderstanding, { task, conversation }),
-            h(TaskSessionBox, { task }),
-            task.lastSummary ? h('div', { className: 'devassistant-tasktab-summary' }, task.lastSummary) : null,
-            task.error ? h('div', { className: 'devassistant-tasktab-summary devassistant-error-text' }, task.error) : null,
+            { key: 'scroll', className: 'devassistant-tasktab-scroll' },
+            h('div', { key: 'title', className: 'devassistant-tasktab-title' }, task.title),
+            h('div', { key: 'meta', className: 'devassistant-tasktab-meta' }, `${STATUS_LABEL[task.status] || task.status}${task.projectTitle ? ` · ${task.projectTitle}` : ''}`),
+            h(NeedsInputBanner, { key: 'needs-banner', task }),
+            h(TaskUnderstanding, { key: 'understanding', task, conversation }),
+            h(TaskSessionBox, { key: 'sessionbox', task }),
+            task.lastSummary ? h('div', { key: 'summary', className: 'devassistant-tasktab-summary' }, task.lastSummary) : null,
+            task.error ? h('div', { key: 'error', className: 'devassistant-tasktab-summary devassistant-error-text' }, task.error) : null,
             task.deliverables?.length
               ? h(
                   'div',
-                  { className: 'devassistant-tasktab-summary' },
+                  { key: 'deliverables', className: 'devassistant-tasktab-summary' },
                   h('div', { className: 'devassistant-tasktab-meta' }, tri('产物', 'Deliverables')),
                   task.deliverables.map((item) => h('div', { key: item.path, className: 'devassistant-product' }, item.path)),
                 )
               : null,
-            h(
-              'div',
-              { className: 'devassistant-card-actions' },
-              h(
-                'button',
-                { type: 'button', className: 'devassistant-btn devassistant-btn-primary', onClick: () => openTaskSession(task) },
-                tri('打开会话', 'Open session'),
-              ),
-              busy
-                ? h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'devassistant-btn',
-                      onClick: () => {
-                        void api('/task', { taskId: task.id, action: 'cancel' }).then(() => panelData.load());
+            editor === 'rework'
+              ? h(TaskActionEditor, { key: 'actions', task, mode: 'rework', onClose: () => setEditor(''), onDone: () => setEditor('') })
+              : editor === 'redispatch'
+                ? h(TaskActionEditor, { key: 'actions', task, mode: 'redispatch', onClose: () => setEditor(''), onDone: () => setEditor('') })
+                : h(
+                    'div',
+                    { key: 'actions', className: 'devassistant-card-actions' },
+                    h(
+                      'button',
+                      { key: 'open', type: 'button', className: 'devassistant-btn devassistant-btn-primary', onClick: () => openTaskSession(task) },
+                      tri('打开会话', 'Open session'),
+                    ),
+                    busy
+                      ? h(
+                          'button',
+                          {
+                            key: 'cancel',
+                            type: 'button',
+                            className: 'devassistant-btn',
+                            onClick: () => void run('cancel'),
+                          },
+                          tri('取消', 'Cancel'),
+                        )
+                      : null,
+                    h(
+                      'button',
+                      {
+                        key: 'rework',
+                        type: 'button',
+                        className: 'devassistant-btn',
+                        'data-devassistant-task-action': 'rework',
+                        onClick: () => setEditor('rework'),
                       },
-                    },
-                    tri('取消', 'Cancel'),
-                  )
-                : null,
-            ),
+                      tri('理解不对？纠错', 'Fix understanding'),
+                    ),
+                    h(
+                      'button',
+                      {
+                        key: 'redispatch',
+                        type: 'button',
+                        className: 'devassistant-btn',
+                        'data-devassistant-task-action': 'redispatch',
+                        onClick: () => setEditor('redispatch'),
+                      },
+                      tri('重新派活', 'Re-dispatch'),
+                    ),
+                    actionError ? h('span', { key: 'action-error', className: 'devassistant-action-error devassistant-error-text' }, actionError) : null,
+                  ),
           ),
           h(
             'div',
@@ -1939,7 +2691,15 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
         const isProject = scope?.kind === 'project';
         const name = assistantName();
         const tasks = snapshot?.tasks ?? [];
-        const recent = [...tasks].sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+        // 0.3.0：隐藏任务不进右栏默认列表；等你处理的任务排最前，其余按更新时间。
+        const recent = tasks
+          .filter((task) => !task.hidden)
+          .sort((a, b) => {
+            const rank = (task) => (task.status === 'needs_input' ? 0 : 1);
+            const diff = rank(a) - rank(b);
+            if (diff) return diff;
+            return (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt);
+          });
         const products = [];
         for (const task of recent) {
           for (const item of task.deliverables ?? []) products.push({ ...item, task });
@@ -1957,6 +2717,8 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
               : null)
           : null;
         const activeTask = selectedTask;
+        // 0.3.0：右栏工作台也放同一套「小助提醒」；是否显示由设置 showReminders 控制。
+        const reminders = h(TaskReminders, { key: 'reminders', tasks: recent, conversation: snapshot?.conversation, settings: snapshot?.settings });
 
         if (activeTask) {
           return h(
@@ -1975,7 +2737,7 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
 
         const head = h(
           'div',
-          { className: 'devassistant-wb-head' },
+          { key: 'head', className: 'devassistant-wb-head' },
           h(
             'span',
             { className: 'devassistant-wb-tab is-active' },
@@ -1990,9 +2752,10 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
             'div',
             { className: 'devassistant-wb devassistant-root', 'data-devassistant-workbench': '1' },
             head,
+            reminders,
             h(
               'div',
-              { className: 'devassistant-section-card' },
+              { key: 'project-card', className: 'devassistant-section-card' },
               h(
                 'div',
                 { className: 'devassistant-project-line' },
@@ -2001,26 +2764,26 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
               ),
               h('div', { className: 'devassistant-project-path' }, project?.path || ''),
             ),
-            h('div', { className: 'devassistant-section-title' }, tri('项目任务', 'Project tasks')),
+            h('div', { key: 'project-tasks-title', className: 'devassistant-section-title' }, tri('项目任务', 'Project tasks')),
             tasks.length
-              ? h('div', { className: 'devassistant-tasklist' }, recent.map((task) => h(TaskRow, { key: task.id, task })))
+              ? h('div', { key: 'project-tasks', className: 'devassistant-tasklist' }, recent.map((task) => h(TaskRow, { key: task.id, task })))
               : h(
                   'div',
-                  { className: 'devassistant-empty' },
+                  { key: 'project-tasks', className: 'devassistant-empty' },
                   h('div', { className: 'devassistant-empty-icon' }, '💬'),
                   h('div', null, tri('暂无任务', 'No tasks yet')),
                   h('div', null, tri('助理派发的任务将在此处显示', 'Tasks dispatched by the assistant will appear here')),
                 ),
-            h('div', { className: 'devassistant-section-title' }, tri('项目产物', 'Project deliverables')),
+            h('div', { key: 'project-products-title', className: 'devassistant-section-title' }, tri('项目产物', 'Project deliverables')),
             products.length
               ? h(
                   'div',
-                  { className: 'devassistant-section-card' },
+                  { key: 'project-products', className: 'devassistant-section-card' },
                   products.map((item) => h('div', { key: `${item.task.id}:${item.path}`, className: 'devassistant-product' }, item.path)),
                 )
               : h(
                   'div',
-                  { className: 'devassistant-empty' },
+                  { key: 'project-products', className: 'devassistant-empty' },
                   h('div', { className: 'devassistant-empty-icon' }, '📦'),
                   h('div', null, tri('暂无产物', 'No deliverables yet')),
                   h('div', null, tri('任务中生成的文件将在此显示', 'Files generated by tasks will appear here')),
@@ -2032,35 +2795,36 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
           'div',
           { className: 'devassistant-wb devassistant-root', 'data-devassistant-workbench': '1' },
           head,
+          reminders,
           h(
             'div',
-            { className: 'devassistant-idcard' },
+            { key: 'idcard', className: 'devassistant-idcard' },
             h('div', { className: 'devassistant-idcard-hang' }),
             h('div', { className: 'devassistant-idcard-avatar' }, h(BotGlyph, { size: 40 })),
             h('div', { className: 'devassistant-idcard-name' }, h('span', null, name), h('span', { className: 'devassistant-online' })),
             h('div', { className: 'devassistant-idcard-sub' }, tri('Dev Assistant Bot', 'Dev Assistant Bot')),
             h('div', { className: 'devassistant-idcard-im' }, tri('绑定 IM，让你更方便地找到我', 'Connect IM to reach me anywhere')),
           ),
-          h('div', { className: 'devassistant-section-title' }, tri('最近任务', 'Recent tasks')),
+          h('div', { key: 'recent-title', className: 'devassistant-section-title' }, tri('最近任务', 'Recent tasks')),
           recent.length
-            ? h('div', { className: 'devassistant-tasklist' }, recent.slice(0, 12).map((task) => h(TaskRow, { key: task.id, task })))
+            ? h('div', { key: 'recent', className: 'devassistant-tasklist' }, recent.slice(0, 12).map((task) => h(TaskRow, { key: task.id, task })))
             : h(
                 'div',
-                { className: 'devassistant-empty' },
+                { key: 'recent', className: 'devassistant-empty' },
                 h('div', { className: 'devassistant-empty-icon' }, '💬'),
                 h('div', null, tri('暂无任务', 'No tasks yet')),
                 h('div', null, tri('助理派发的任务将在此处显示', 'Tasks dispatched by the assistant will appear here')),
               ),
-          h('div', { className: 'devassistant-section-title' }, tri('工作产物', 'Deliverables')),
+          h('div', { key: 'products-title', className: 'devassistant-section-title' }, tri('工作产物', 'Deliverables')),
           products.length
             ? h(
                 'div',
-                { className: 'devassistant-tasklist' },
+                { key: 'products', className: 'devassistant-tasklist' },
                 products.slice(0, 12).map((item) => h('div', { key: `${item.task.id}:${item.path}`, className: 'devassistant-product' }, item.path)),
               )
             : h(
                 'div',
-                { className: 'devassistant-empty' },
+                { key: 'products', className: 'devassistant-empty' },
                 h('div', { className: 'devassistant-empty-icon' }, '📦'),
                 h('div', null, tri('暂无产物', 'No deliverables yet')),
                 h('div', null, tri('任务中生成的文件将在此显示', 'Files generated by tasks will appear here')),
@@ -2347,16 +3111,424 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
         );
       }
 
-      function PanelTaskCard({ task, conversation, onCancel }) {
-        const busy = task.status === 'running' || task.status === 'needs_input';
+      /**
+       * 0.3.0：任务卡上的「等你处理」提示条：说清在等什么（审批 / 回答提问），
+       * 并给一个直接打开执行会话的按钮；不会自动帮用户决定。
+       */
+      function NeedsInputBanner({ task }) {
+        if (task?.status !== 'needs_input') return null;
+        const count = Number(task.pendingRequests) || 0;
+        const kind = task.pendingRequestType === 'approval'
+          ? tri('等待你审批', 'Waiting for your approval')
+          : task.pendingRequestType === 'user_question'
+            ? tri('等待你回答提问', 'Waiting for your answer')
+            : tri('等待你处理', 'Waiting for you');
+        return h(
+          'div',
+          { className: 'devassistant-needs-banner', 'data-devassistant-needs-banner': task.id },
+          h('span', { 'aria-hidden': 'true' }, '⏳'),
+          h('span', null, `${kind}${count > 1 ? `（${count}）` : ''}`),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'devassistant-btn devassistant-btn-inline',
+              onClick: (event) => {
+                event?.stopPropagation?.();
+                openTaskSession(task);
+              },
+            },
+            tri('去处理', 'Handle now'),
+          ),
+        );
+      }
+
+      /**
+       * 0.3.0：任务提醒（「小助」对话侧 / 右栏工作台）。
+       * 任务需要用户动作时（needs_input / 失败）或进行中可纠错改派时，小助主动把任务
+       * 摆在对话上方，并直接提供「纠错/追加指令、改派/重新派活、取消、打开会话」。
+       * 任务板只保留查看信息，不再作为操作入口。
+       */
+      function reminderTaskGroups(tasks) {
+        const visible = (Array.isArray(tasks) ? tasks : []).filter((task) => task && !task.hidden);
+        const byTime = (a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+        return {
+          waiting: visible.filter((task) => task.status === 'needs_input' || task.status === 'failed').sort(byTime),
+          active: visible.filter((task) => task.status === 'running').sort(byTime),
+        };
+      }
+
+      function reminderReason(task) {
+        if (task.status === 'needs_input') {
+          const count = Number(task.pendingRequests) || 0;
+          const kind =
+            task.pendingRequestType === 'approval'
+              ? tri('等待你审批', 'Waiting for your approval')
+              : task.pendingRequestType === 'user_question'
+                ? tri('等待你回答提问', 'Waiting for your answer')
+                : tri('等待你处理', 'Waiting for you');
+          return `${kind}${count > 1 ? `（${count}）` : ''}`;
+        }
+        if (task.status === 'failed') return tri('任务失败，需要你决定下一步', 'Task failed; it needs your decision');
+        if (task.status === 'running') return tri('进行中', 'In progress');
+        return STATUS_LABEL[task.status] || task.status || '';
+      }
+
+      /** 读取提醒卡里输入框的当前值（按钮的 form 或表单提交事件都能拿到）。 */
+      function reminderInstructions(event) {
+        const current = event?.currentTarget ?? null;
+        const form = current?.form ?? current ?? null;
+        const field = form?.elements?.instructions ?? null;
+        return String(field?.value ?? '');
+      }
+
+      const TaskReminderCard = memo(function TaskReminderCard({ task, conversation }) {
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState('');
+        // 展开状态由卡片自己持有：轮询刷新 / 父级重渲染不会把已展开的详情收回去。
+        const [open, setOpen] = useState(false);
+        const isWaiting = task.status === 'needs_input';
+        const isFailed = task.status === 'failed';
+        const isRunning = task.status === 'running';
+        const canCancel = isWaiting || isRunning;
+        const run = async (action, extra) => {
+          if (busy) return { ok: false };
+          setBusy(true);
+          setError('');
+          try {
+            await runTaskAction(task.id, action, extra);
+            return { ok: true };
+          } catch (err) {
+            setError(`${tri('操作失败', 'Action failed')}: ${String(err?.message ?? err)}`);
+            return { ok: false };
+          } finally {
+            setBusy(false);
+          }
+        };
+        const submit = (mode, event) => {
+          const instructions = reminderInstructions(event).trim();
+          if (mode === 'rework' && !instructions) {
+            setError(tri('请先写下要纠错 / 追加的指令', 'Write the correction first'));
+            return Promise.resolve({ ok: false });
+          }
+          return run(mode, { instructions });
+        };
+        const time = formatTime(task.updatedAt || task.createdAt);
         return h(
           'div',
           {
-            className: 'devassistant-card',
+            className: `devassistant-reminder devassistant-reminder-${task.status}`,
+            'data-devassistant-reminder': task.id,
+            'data-devassistant-reminder-status': task.status,
+          },
+          h(
+            'div',
+            { className: 'devassistant-reminder-row' },
+            h(
+              'details',
+              // 0.3.0：默认折叠 —— 提醒先是一行轻提示，用户主动展开才出现理解和操作。
+              {
+                className: 'devassistant-reminder-details',
+                open,
+                onToggle: (event) => setOpen(Boolean(event?.currentTarget?.open)),
+              },
+              h(
+                'summary',
+                {
+                  className: 'devassistant-reminder-summary',
+                  title: tri('展开查看详情 / 操作', 'Expand for details / actions'),
+                  'data-devassistant-reminder-summary': task.id,
+                },
+                h('span', { className: `devassistant-reminder-dot ${statusClass(task.status)}`, 'aria-hidden': 'true' }),
+                h('span', { className: 'devassistant-reminder-title' }, task.title),
+                h('span', { className: 'devassistant-reminder-reason' }, reminderReason(task)),
+                time ? h('span', { className: 'devassistant-reminder-time' }, time) : null,
+                h('span', { className: 'devassistant-reminder-more', 'aria-hidden': 'true' }, '⌄'),
+              ),
+              h(
+                'div',
+                { className: 'devassistant-reminder-body', 'data-devassistant-reminder-body': task.id },
+                h(TaskUnderstanding, { task, conversation }),
+                h(
+                  'form',
+                  {
+                    className: 'devassistant-reminder-form',
+                    'data-devassistant-reminder-form': task.id,
+                    onSubmit: (event) => {
+                      event?.preventDefault?.();
+                      void submit('rework', event);
+                    },
+                  },
+                  h('input', {
+                    className: 'devassistant-reminder-input',
+                    type: 'text',
+                    name: 'instructions',
+                    autoComplete: 'off',
+                    placeholder: tri(
+                      '理解不对？写下要纠错 / 追加的指令…',
+                      'Understanding wrong? Write the correction / follow-up…',
+                    ),
+                    'data-devassistant-reminder-input': task.id,
+                  }),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'devassistant-btn',
+                      disabled: busy,
+                      'data-devassistant-reminder-action': 'rework',
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        return submit('rework', event);
+                      },
+                    },
+                    tri('纠错 / 返工 / 追加指令', 'Fix / rework / append'),
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'devassistant-btn',
+                      disabled: busy,
+                      'data-devassistant-reminder-action': 'redispatch',
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        return submit('redispatch', event);
+                      },
+                    },
+                    tri('改派 / 重新派活', 'Re-dispatch'),
+                  ),
+                ),
+                h(
+                  'div',
+                  { className: 'devassistant-reminder-actions' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: `devassistant-btn${isWaiting ? ' devassistant-btn-primary' : ''}`,
+                      'data-devassistant-reminder-action': 'open',
+                      onClick: (event) => {
+                        event?.stopPropagation?.();
+                        openTaskSession(task);
+                      },
+                    },
+                    isWaiting ? tri('去处理', 'Handle now') : tri('打开会话', 'Open session'),
+                  ),
+                  canCancel
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'devassistant-btn',
+                          disabled: busy,
+                          'data-devassistant-reminder-action': 'cancel',
+                          onClick: (event) => {
+                            event?.stopPropagation?.();
+                            return run('cancel');
+                          },
+                        },
+                        tri('取消任务', 'Cancel task'),
+                      )
+                    : null,
+                  error ? h('span', { className: 'devassistant-action-error devassistant-error-text' }, error) : null,
+                ),
+              ),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'devassistant-reminder-dismiss',
+                title: tri(
+                  '忽略这条提醒；任务状态变化后会再次提醒',
+                  'Ignore this reminder; it returns when the task changes',
+                ),
+                'aria-label': tri('忽略这条提醒', 'Ignore this reminder'),
+                'data-devassistant-reminder-dismiss': task.id,
+                onClick: (event) => {
+                  event?.stopPropagation?.();
+                  dismissReminder(task);
+                },
+              },
+              '×',
+            ),
+          ),
+        );
+      });
+
+      const TaskReminders = memo(function TaskReminders({ tasks, conversation, settings }) {
+        // hooks 必须在任何早返回之前调用。
+        const dismissed = useStore(reminderDismissStore).dismissed ?? {};
+        if (settings?.showReminders === false) return null;
+        const { waiting, active } = reminderTaskGroups(tasks);
+        const isDismissed = (task) => dismissed[task.id] === reminderSignature(task);
+        const waitingShown = waiting.filter((task) => !isDismissed(task));
+        const activeShown = active.filter((task) => !isDismissed(task));
+        if (!waitingShown.length && !activeShown.length) return null;
+        const summary = waitingShown.length
+          ? waitingShown.length === 1
+            ? tri('1 个等你', '1 waiting')
+            : tri(`${waitingShown.length} 个等你`, `${waitingShown.length} waiting`)
+          : activeShown.length === 1
+            ? tri('1 个进行中', '1 running')
+            : tri(`${activeShown.length} 个进行中`, `${activeShown.length} running`);
+        return h(
+          'div',
+          {
+            className: 'devassistant-reminders',
+            'data-devassistant-reminders': '1',
+            'data-devassistant-reminder-waiting': String(waitingShown.length),
+            'data-devassistant-reminder-active': String(activeShown.length),
+          },
+          h(
+            'div',
+            { className: 'devassistant-reminders-head' },
+            h('span', { className: 'devassistant-reminders-title' }, tri('小助提醒', 'From Dev Assistant')),
+            h('span', { className: 'devassistant-reminders-summary' }, summary),
+            h('span', { className: 'devassistant-spacer' }),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'devassistant-reminders-action',
+                title: tri(
+                  '忽略当前这批提醒；任务状态变化后会再次提醒（不影响任务状态和计数）',
+                  'Ignore this batch; reminders return when a task changes (task state and counts stay unchanged)',
+                ),
+                'data-devassistant-reminders-dismiss-all': '1',
+                onClick: () => dismissAllReminders([...waiting, ...active]),
+              },
+              tri('忽略本批', 'Ignore all'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'devassistant-reminders-action',
+                title: tri(
+                  '关闭提醒卡；可在「设置 → 小助」里重新打开',
+                  'Turn off reminder cards; re-enable in Settings → Dev Assistant',
+                ),
+                'data-devassistant-reminders-disable': '1',
+                onClick: () => setRemindersEnabled(false),
+              },
+              tri('关闭提醒', 'Turn off'),
+            ),
+          ),
+          waitingShown.map((task) => h(TaskReminderCard, { key: task.id, task, conversation })),
+          activeShown.length
+            ? h(
+                'div',
+                { className: 'devassistant-reminders-group', 'data-devassistant-reminder-group': 'running' },
+                h(
+                  'div',
+                  { className: 'devassistant-reminders-group-title' },
+                  tri('进行中', 'In progress'),
+                ),
+                activeShown.map((task) => h(TaskReminderCard, { key: task.id, task, conversation })),
+              )
+            : null,
+        );
+      });
+
+      /** 0.3.0：任务卡上的「返工 / 纠错」或「重新派活」输入区（点按钮后展开）。 */
+      function TaskActionEditor({ task, mode, onClose, onDone }) {
+        const [text, setText] = useState('');
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState('');
+        const placeholder =
+          mode === 'redispatch'
+            ? tri('在新会话里重新派活的说明（可留空，沿用原任务理解）', 'Instructions for the re-dispatched task (optional; reuses the original understanding)')
+            : tri('告诉小助哪里理解错了 / 要改什么，指令会发到这个执行会话', 'Tell Dev Assistant what was misunderstood / to change; sent to this execution session');
+        const submit = async () => {
+          if (busy) return;
+          if (mode === 'rework' && !text.trim()) {
+            setError(tri('请填写纠错指令', 'Please enter the correction'));
+            return;
+          }
+          setBusy(true);
+          setError('');
+          try {
+            await runTaskAction(task.id, mode, { instructions: text.trim() });
+            onDone?.();
+          } catch (err) {
+            setError(`${tri('操作失败', 'Action failed')}: ${String(err?.message ?? err)}`);
+          } finally {
+            setBusy(false);
+          }
+        };
+        return h(
+          'div',
+          { className: 'devassistant-card-actions', 'data-devassistant-task-editor': `${task.id}:${mode}` },
+          h('textarea', {
+            className: 'devassistant-input',
+            value: text,
+            rows: 2,
+            placeholder,
+            'data-devassistant-task-input': mode,
+            onChange: (event) => setText(event.target.value),
+            onClick: (event) => event.stopPropagation(),
+          }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'devassistant-btn devassistant-btn-primary',
+              disabled: busy,
+              'data-devassistant-task-submit': mode,
+              onClick: (event) => {
+                event?.stopPropagation?.();
+                void submit();
+              },
+            },
+            busy
+              ? '…'
+              : mode === 'redispatch'
+                ? tri('重新派活', 'Re-dispatch')
+                : tri('发送纠错', 'Send correction'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'devassistant-btn',
+              disabled: busy,
+              onClick: (event) => {
+                event?.stopPropagation?.();
+                onClose?.();
+              },
+            },
+            tri('取消', 'Cancel'),
+          ),
+          error ? h('span', { className: 'devassistant-action-error devassistant-error-text' }, error) : null,
+        );
+      }
+
+      /**
+       * 0.3.0：任务卡只做查看（状态 / 理解 / 产物 / 打开会话）。
+       * 取消、纠错、重新派活等操作统一放到「小助」对话侧的 TaskReminders 提醒卡；
+       * 这里只保留一个很小的「隐藏」链接，用于管理任务板默认视图。
+       */
+      const PanelTaskCard = memo(function PanelTaskCard({ task, conversation }) {
+        const [error, setError] = useState('');
+        const run = async (action) => {
+          setError('');
+          try {
+            await runTaskAction(task.id, action);
+          } catch (err) {
+            setError(String(err?.message ?? err));
+          }
+        };
+        return h(
+          'div',
+          {
+            className: `devassistant-card${task.hidden ? ' is-hidden' : ''}`,
             'data-devassistant-taskcard': task.id,
+            'data-devassistant-task-status': task.status,
             title: tri('打开执行会话', 'Open the execution session'),
             onClick: (event) => {
-              if (event?.target?.closest?.('button, a')) return;
+              if (event?.target?.closest?.('button, a, textarea, input')) return;
               openTaskSession(task);
             },
           },
@@ -2366,12 +3538,26 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
             h('div', { className: 'devassistant-card-title' }, task.title),
             h(PanelStatusChip, { status: task.status }),
           ),
+          h(NeedsInputBanner, { task }),
           h(TaskUnderstanding, { task, conversation }),
           h(TaskSessionBox, { task }),
           h(
             'div',
-            { className: 'devassistant-card-meta' },
-            [task.projectTitle, formatTime(task.updatedAt || task.createdAt)].filter(Boolean).join(' · '),
+            { className: 'devassistant-card-meta devassistant-card-meta-row' },
+            h('span', null, [task.projectTitle, formatTime(task.updatedAt || task.createdAt)].filter(Boolean).join(' · ')),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'devassistant-card-mini-action',
+                'data-devassistant-task-minor': task.hidden ? 'unhide' : 'hide',
+                onClick: (event) => {
+                  event?.stopPropagation?.();
+                  void run(task.hidden ? 'unhide' : 'hide');
+                },
+              },
+              task.hidden ? tri('取消隐藏', 'Unhide') : tri('隐藏', 'Hide'),
+            ),
           ),
           task.lastSummary ? h('div', { className: 'devassistant-card-summary' }, task.lastSummary) : null,
           task.error ? h('div', { className: 'devassistant-card-summary devassistant-error' }, task.error) : null,
@@ -2385,26 +3571,32 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
                 ),
               )
             : null,
-          h(
-            'div',
-            { className: 'devassistant-card-actions' },
-            h(
-              'button',
-              { type: 'button', className: 'devassistant-btn', onClick: () => openTaskSession(task) },
-              tri('打开会话', 'Open session'),
-            ),
-            busy
-              ? h(
-                  'button',
-                  { type: 'button', className: 'devassistant-btn', onClick: () => onCancel(task.id) },
-                  tri('取消', 'Cancel'),
-                )
-              : null,
-          ),
+          error ? h('div', { className: 'devassistant-action-error devassistant-error-text' }, error) : null,
         );
+      });
+
+      /** 0.3.0：任务板/头部的状态分组定义（顺序 = 需要你处理的最先）。 */
+      const BOARD_SECTIONS = [
+        { key: 'needs_input', label: tri('等你处理', 'Needs you') },
+        { key: 'running', label: tri('进行中', 'In progress') },
+        { key: 'done', label: tri('已完成', 'Done') },
+        { key: 'failed', label: tri('失败', 'Failed') },
+        { key: 'cancelled', label: tri('已停止', 'Stopped') },
+      ];
+
+      function countTasksByStatus(tasks) {
+        const counts = { total: 0, needs_input: 0, running: 0, done: 0, failed: 0, cancelled: 0 };
+        for (const task of Array.isArray(tasks) ? tasks : []) {
+          counts.total += 1;
+          if (counts[task.status] !== undefined) counts[task.status] += 1;
+        }
+        return counts;
       }
 
-      function PanelTaskBoard({ snapshot, onCancel, loading = false }) {
+      function PanelTaskBoard({ snapshot, loading = false }) {
+        // 0.3.0：隐藏的任务默认不进任务板（数据仍保留，可点「显示已隐藏」找回）。
+        // hooks 必须在任何早返回之前调用，保证 loading ↔ 有任务切换时顺序一致。
+        const [showHidden, setShowHidden] = useState(false);
         // 0.2.8：首次进入面板时 snapshot 还没回来，不能先显示「暂无任务」再跳到
         // 真实任务列表；用中性加载态占住任务板，避免任务板闪烁。
         if (loading) {
@@ -2415,37 +3607,244 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
             ` ${tri('正在加载任务…', 'Loading tasks…')}`,
           );
         }
-        const tasks = snapshot?.tasks ?? [];
-        if (!tasks.length) {
+        const allTasks = snapshot?.tasks ?? [];
+        const counts = countTasksByStatus(allTasks);
+        const hiddenCount = allTasks.filter((task) => task.hidden).length;
+        const tasks = allTasks.filter((task) => showHidden || !task.hidden);
+        if (!allTasks.length) {
           return h('div', { className: 'devassistant-chat-empty' }, tri('暂无任务。派活后会在这里出现任务卡。', 'No tasks yet. Cards appear here after dispatch.'));
         }
-        const order = ['needs_input', 'running', 'done', 'failed', 'cancelled'];
-        const sorted = [...tasks].sort((a, b) => {
-          const rank = order.indexOf(a.status) - order.indexOf(b.status);
-          if (rank !== 0) return rank;
-          return (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt);
-        });
         const isGlobal = (snapshot?.scope?.kind ?? 'global') === 'global';
-        const groups = [];
-        if (isGlobal) {
-          for (const task of sorted) {
-            const key = task.workspaceId || '';
-            let group = groups.find((item) => item.key === key);
-            if (!group) {
-              group = { key, title: task.projectTitle || key, tasks: [] };
-              groups.push(group);
+        // 0.3.0：先按状态分组（等你处理 → 进行中 → 已完成 → 失败 → 已停止），组内再按项目（全局范围）与更新时间排。
+        const sections = [];
+        const sorted = [...tasks].sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+        for (const section of BOARD_SECTIONS) {
+          const sectionTasks = sorted.filter((task) => task.status === section.key);
+          if (!sectionTasks.length) continue;
+          const byProject = [];
+          if (isGlobal) {
+            for (const task of sectionTasks) {
+              const key = task.workspaceId || '';
+              let group = byProject.find((item) => item.key === key);
+              if (!group) {
+                group = { key, title: task.projectTitle || key, tasks: [] };
+                byProject.push(group);
+              }
+              group.tasks.push(task);
             }
-            group.tasks.push(task);
+          } else {
+            byProject.push({ key: 'project', title: '', tasks: sectionTasks });
           }
-        } else {
-          groups.push({ key: 'project', title: '', tasks: sorted });
+          sections.push({ ...section, count: sectionTasks.length, groups: byProject });
         }
-        return groups.map((group) =>
+        const countChips = h(
+          'div',
+          { className: 'devassistant-board-counts', 'data-devassistant-board-counts': '1' },
+          [
+            { key: 'all', label: tri('全部', 'All'), value: allTasks.length },
+            ...BOARD_SECTIONS.map((section) => ({ key: section.key, label: section.label, value: counts[section.key] })),
+          ]
+            .filter((item) => item.key === 'all' || item.value > 0)
+            .map((item) =>
+              h(
+                'span',
+                {
+                  key: item.key,
+                  className: `devassistant-board-count${item.key === 'needs_input' ? ' is-needs' : ''}`,
+                  'data-devassistant-board-count': item.key,
+                },
+                `${item.label} ${item.value}`,
+              ),
+            ),
+        );
+        return h(
+          'div',
+          { 'data-devassistant-taskboard': '1' },
+          countChips,
+          hiddenCount && !showHidden
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'devassistant-btn devassistant-btn-inline',
+                  'data-devassistant-toggle-hidden': '1',
+                  key: 'show-hidden',
+                  onClick: () => setShowHidden(true),
+                },
+                `${tri('显示已隐藏的任务', 'Show hidden tasks')} (${hiddenCount})`,
+              )
+            : null,
+          showHidden && hiddenCount
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'devassistant-btn devassistant-btn-inline',
+                  'data-devassistant-toggle-hidden': '1',
+                  key: 'hide-hidden',
+                  onClick: () => setShowHidden(false),
+                },
+                tri('收起已隐藏的任务', 'Hide hidden tasks'),
+              )
+            : null,
+          sections.map((section) =>
+            h(
+              'div',
+              {
+                key: section.key,
+                className: `devassistant-board-section${section.key === 'needs_input' ? ' is-needs' : ''}`,
+                'data-devassistant-board-section': section.key,
+              },
+              h(
+                'div',
+                { className: 'devassistant-board-section-title' },
+                h('span', null, section.label),
+                h('span', { className: 'devassistant-board-count-badge' }, String(section.count)),
+              ),
+              section.groups.map((group) =>
+                h(
+                  'div',
+                  { key: `${section.key}:${group.key || 'group'}` },
+                  isGlobal && group.title ? h('div', { className: 'devassistant-group' }, group.title) : null,
+                  group.tasks.map((task) => h(PanelTaskCard, { key: task.id, task, conversation: snapshot?.conversation })),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      /**
+       * 0.3.1：面板内文件预览弹层。文本按行号展示，图片按 Blob URL 展示；
+       * 读取中/失败都给出可读状态，不把 DSH 的原始导航错误抛给 ChatView。
+       */
+      function FilePreviewModal({ preview, onClose }) {
+        const targetRef = useRef(null);
+        const targetLine = Number(preview?.line) > 0 ? Math.trunc(Number(preview.line)) : null;
+        useEffect(() => {
+          const node = targetRef.current;
+          if (node && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'center' });
+        }, [preview?.id, preview?.status, targetLine]);
+        useEffect(() => {
+          if (!preview || typeof document === 'undefined') return undefined;
+          const onKeyDown = (event) => {
+            if (event?.key !== 'Escape') return;
+            event.preventDefault?.();
+            event.stopPropagation?.();
+            onClose?.();
+          };
+          document.addEventListener('keydown', onKeyDown);
+          return () => document.removeEventListener('keydown', onKeyDown);
+        }, [preview, onClose]);
+        if (!preview) return null;
+
+        const title = filePreviewName(preview.path);
+        const ready = preview.status === 'ready';
+        const firstLine = Number(preview.offset) > 0 ? Number(preview.offset) : 1;
+        const textLines = ready && preview.kind === 'text' ? String(preview.content ?? '').split('\n') : [];
+        const lastLine = firstLine + Math.max(0, textLines.length - 1);
+
+        return h(
+          'div',
+          {
+            className: 'devassistant-file-preview-backdrop',
+            'data-devassistant-file-preview': '1',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': tri(`文件预览：${title}`, `File preview: ${title}`),
+            onClick: (event) => {
+              if (event && event.target === event.currentTarget) onClose?.();
+            },
+          },
           h(
             'div',
-            { key: group.key || 'group' },
-            isGlobal && group.title ? h('div', { className: 'devassistant-group' }, group.title) : null,
-            group.tasks.map((task) => h(PanelTaskCard, { key: task.id, task, conversation: snapshot?.conversation, onCancel })),
+            { className: 'devassistant-file-preview' },
+            h(
+              'div',
+              { className: 'devassistant-file-preview-head' },
+              h('span', { className: 'devassistant-file-preview-title' }, title),
+              h('span', { className: 'devassistant-file-preview-path', title: preview.path }, preview.path),
+              targetLine
+                ? h(
+                    'span',
+                    { className: 'devassistant-file-preview-line', 'data-devassistant-file-preview-line': '1' },
+                    tri(`第 ${targetLine} 行`, `Line ${targetLine}`),
+                  )
+                : null,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'devassistant-file-preview-close',
+                  'data-devassistant-file-preview-close': '1',
+                  title: tri('关闭预览', 'Close preview'),
+                  'aria-label': tri('关闭预览', 'Close preview'),
+                  onClick: onClose,
+                },
+                '✕',
+              ),
+            ),
+            h(
+              'div',
+              { className: 'devassistant-file-preview-body' },
+              preview.status === 'loading'
+                ? h(
+                    'div',
+                    { className: 'devassistant-file-preview-state', 'data-devassistant-file-preview-loading': '1' },
+                    h('span', { className: 'devassistant-spinner' }),
+                    ` ${tri('正在打开文件…', 'Opening file…')}`,
+                  )
+                : null,
+              preview.status === 'error'
+                ? h(
+                    'div',
+                    {
+                      className: 'devassistant-file-preview-state devassistant-error-text',
+                      role: 'alert',
+                      'data-devassistant-file-preview-error': '1',
+                    },
+                    preview.error || tri('无法打开文件', 'Could not open the file'),
+                  )
+                : null,
+              ready && preview.kind === 'image'
+                ? h(
+                    'div',
+                    { className: 'devassistant-file-preview-image-wrap' },
+                    h('img', { className: 'devassistant-file-preview-image', src: preview.imageUrl, alt: preview.path }),
+                  )
+                : null,
+              ready && preview.kind === 'text'
+                ? h(
+                    'div',
+                    { className: 'devassistant-file-preview-code' },
+                    textLines.map((text, index) => {
+                      const number = firstLine + index;
+                      const isTarget = targetLine !== null && number === targetLine;
+                      return h(
+                        'div',
+                        {
+                          key: `${preview.id}:${number}`,
+                          className: `devassistant-file-preview-row${isTarget ? ' is-target' : ''}`,
+                          'data-file-preview-line': String(number),
+                          ref: isTarget ? targetRef : undefined,
+                        },
+                        h('span', { className: 'devassistant-file-preview-lineno', 'aria-hidden': 'true' }, String(number)),
+                        h('span', { className: 'devassistant-file-preview-code-text' }, text || ' '),
+                      );
+                    }),
+                  )
+                : null,
+            ),
+            ready && preview.kind === 'text' && preview.eof === false
+              ? h(
+                  'div',
+                  { className: 'devassistant-file-preview-foot' },
+                  tri(
+                    `当前显示第 ${firstLine}–${lastLine} 行；可切到普通会话后打开完整文件。`,
+                    `Showing lines ${firstLine}–${lastLine}; switch to a normal conversation to open the full file.`,
+                  ),
+                )
+              : null,
           ),
         );
       }
@@ -2475,6 +3874,7 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
         const snapshot = state.snapshot;
         const leader = snapshot?.leader ?? {};
         const tasks = snapshot?.tasks ?? [];
+        const waitingTasks = tasks.filter((task) => task.status === 'needs_input' && !task.hidden);
         // 主对话与右侧会话各自 retain；只 retain，不改变全局 mainView/侧栏选中，也不切换 panel。
         const leaderRetain = useRetainedSession(leader.sessionId, 'devassistant');
         const sideId = state.sideSession?.sessionId ?? null;
@@ -2485,6 +3885,7 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
 
         useEffect(() => {
           injectStyles();
+          ensureSidebarFileOpenFallback();
           panelData.start();
           return () => panelData.stop();
         }, []);
@@ -2526,15 +3927,6 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
           }
         }, [draft, sending]);
 
-        const cancel = useCallback(async (taskId) => {
-          try {
-            await api('/task', { taskId, action: 'cancel' });
-            await panelData.load();
-          } catch (error) {
-            setSendError(String(error?.message ?? error));
-          }
-        }, []);
-
         const isGlobalScope = (snapshot?.scope?.kind ?? state.scope?.kind) !== 'project';
         // 0.2.8：项目标题先用 state.scope 里带着的 title（点文件夹时已知），
         // snapshot 回来后再用权威值；避免首帧把项目标成「全局」再跳回项目名。
@@ -2548,11 +3940,18 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
           ? tri('所有项目都能派活；记忆跨项目共享。', 'Dispatch to any project; shared cross-project memory.')
           : tri('只在这个项目里派活；只读本项目的文件与历史会话。', "Dispatch inside this project only; reads this project's files and sessions.");
         const unavailable = snapshot && snapshot.capabilities && snapshot.capabilities.sessions === false;
-        const examples = [
-          tri('给这个项目加一个导出 CSV 的功能', 'Add CSV export to this project'),
-          tri('看看最近的历史会话，总结登录模块的改动', 'Search recent sessions and summarize the auth module changes'),
-          tri('把 README 里过时的命令更新一下', 'Update the outdated commands in the README'),
-        ];
+        // 0.3.0：示例按范围区分 —— 全局范围（还没选项目）不能出现「这个项目」字样的示例。
+        const examples = isGlobalScope
+          ? [
+              tri('看看最近的历史会话，总结登录模块的改动', 'Search recent sessions and summarize the auth module changes'),
+              tri('梳理最近的会话，列出还没收尾的任务', 'Review recent sessions and list unfinished tasks'),
+              tri('给任意一个项目加一个导出 CSV 的功能', 'Add CSV export to any project'),
+            ]
+          : [
+              tri('给这个项目加一个导出 CSV 的功能', 'Add CSV export to this project'),
+              tri('看看最近的历史会话，总结登录模块的改动', 'Search recent sessions and summarize the auth module changes'),
+              tri('把 README 里过时的命令更新一下', 'Update the outdated commands in the README'),
+            ];
         const onKeyDown = (event) => {
           if (event.key === 'Enter' && !event.shiftKey) {
             event.preventDefault();
@@ -2757,18 +4156,29 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
           { className: 'devassistant-panel devassistant-root', 'data-devassistant-panel': '1' },
           h(
             'div',
-            { className: 'devassistant-header' },
+            { key: 'header', className: 'devassistant-header' },
             h('span', { className: 'devassistant-title' }, name),
             h('span', { className: `devassistant-range ${isGlobalScope ? 'is-global' : 'is-project'}`, 'data-devassistant-range': isGlobalScope ? 'global' : 'project', title: rangeHint },
               isGlobalScope ? '🌐 ' : '📁 ',
               rangeLabel,
             ),
             h('span', { className: 'devassistant-scope', title: scopeTitle }, isGlobalScope ? tri('全局', 'Global') : scopeTitle),
-            snapshot?.counts
+            snapshot?.counts || snapshot?.taskCounts
               ? h(
-                  'span',
-                  { className: 'devassistant-card-meta' },
-                  `${tri('运行中', 'Running')} ${snapshot.counts.running ?? 0} · ${tri('等你处理', 'Needs you')} ${snapshot.counts.needsInput ?? 0}`,
+                  waitingTasks.length ? 'button' : 'span',
+                  {
+                    type: waitingTasks.length ? 'button' : undefined,
+                    className: `devassistant-card-meta${waitingTasks.length ? ' devassistant-header-counts' : ''}`,
+                    'data-devassistant-header-counts': '1',
+                    'data-devassistant-header-needs-open': waitingTasks.length ? waitingTasks[0].id : undefined,
+                    title: waitingTasks.length ? tri('点击打开最近一个等你处理的任务', 'Open the latest task that needs you') : undefined,
+                    onClick: waitingTasks.length ? () => openTaskSession(waitingTasks[0]) : undefined,
+                  },
+                  [
+                    `${tri('进行中', 'In progress')} ${snapshot?.taskCounts?.inProgress ?? snapshot?.counts?.running ?? 0}`,
+                    `${tri('等你处理', 'Needs you')} ${snapshot?.taskCounts?.needsInput ?? snapshot?.counts?.needsInput ?? 0}`,
+                    `${tri('已完成', 'Done')} ${snapshot?.taskCounts?.finished ?? snapshot?.taskCounts?.done ?? 0}`,
+                  ].join(' · '),
                 )
               : null,
             h('span', { className: 'devassistant-spacer' }),
@@ -2793,7 +4203,7 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
           rangeHiddenNotice
             ? h(
                 'div',
-                { className: 'devassistant-banner devassistant-banner-info', 'data-devassistant-range-hidden': '1' },
+                { key: 'range-hidden', className: 'devassistant-banner devassistant-banner-info', 'data-devassistant-range-hidden': '1' },
                 tri('这个范围入口已被隐藏。', 'This range entry is hidden.'),
                 ' ',
                 h('button', { type: 'button', className: 'devassistant-btn devassistant-btn-inline', onClick: () => goToDevAssistantSettings() }, tri('去设置里重新打开', 'Re-enable in settings')),
@@ -2802,34 +4212,55 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
           rangesAllHidden()
             ? h(
                 'div',
-                { className: 'devassistant-banner devassistant-banner-info', 'data-devassistant-all-hidden': '1' },
+                { key: 'all-hidden', className: 'devassistant-banner devassistant-banner-info', 'data-devassistant-all-hidden': '1' },
                 tri('全局和项目入口都已隐藏。', 'Both global and project entries are hidden.'),
                 ' ',
                 h('button', { type: 'button', className: 'devassistant-btn devassistant-btn-inline', onClick: () => goToDevAssistantSettings() }, tri('去设置', 'Open settings')),
               )
             : null,
-          state.error ? h('div', { className: 'devassistant-banner' }, state.error) : null,
-          !state.error && leader.error ? h('div', { className: 'devassistant-banner' }, leader.error.message) : null,
+          // 这些条件提示条必须带稳定 key：否则宿主偶尔报错/恢复时，React 会按位置
+          // 复用后面的 div，把整个 body（含原生对话）卸载重建，表现就是整块闪一下。
+          state.error ? h('div', { key: 'panel-error', className: 'devassistant-banner' }, state.error) : null,
+          !state.error && leader.error ? h('div', { key: 'leader-error', className: 'devassistant-banner' }, leader.error.message) : null,
           chatError
             ? h(
                 'div',
-                { className: 'devassistant-banner' },
+                { key: 'chat-error', className: 'devassistant-banner' },
                 `${tri('原生对话加载失败，已退回简化输入框', 'Native chat failed to load; using the simplified composer')}: ${chatError}`,
               )
             : null,
-          unavailable ? h('div', { className: 'devassistant-banner' }, tri('当前 DSH 版本缺少必要的会话服务，小助暂不可用。', 'This DSH build is missing required session services; Dev Assistant is unavailable.')) : null,
+          unavailable
+            ? h(
+                'div',
+                { key: 'unavailable', className: 'devassistant-banner' },
+                tri('当前 DSH 版本缺少必要的会话服务，小助暂不可用。', 'This DSH build is missing required session services; Dev Assistant is unavailable.'),
+              )
+            : null,
           h(
             'div',
-            { className: `devassistant-body${sideId ? ' has-side' : ''}` },
-            h('div', { className: 'devassistant-chat' }, chatBody),
+            { key: 'body', className: `devassistant-body${sideId ? ' has-side' : ''}` },
+            h(
+              'div',
+              { className: 'devassistant-chat' },
+              // 0.3.0：小助提醒可忽略、可整体关闭；提醒卡默认只是紧凑提示，操作折在详情里。
+              h(TaskReminders, { tasks, conversation: snapshot?.conversation, settings: snapshot?.settings }),
+              chatBody,
+            ),
             h(
               'div',
               { className: 'devassistant-tasks' },
               h('div', { className: 'devassistant-tasks-head' }, `${tri('任务', 'Tasks')} · ${snapshot ? tasks.length : '…'}`),
-              h('div', { className: 'devassistant-task-scroll' }, h(PanelTaskBoard, { snapshot, loading: !snapshot, onCancel: cancel })),
+              h('div', { className: 'devassistant-task-scroll' }, h(PanelTaskBoard, { snapshot, loading: !snapshot })),
             ),
             sidePane,
           ),
+          state.filePreview
+            ? h(FilePreviewModal, {
+                key: 'file-preview',
+                preview: state.filePreview,
+                onClose: closeFilePreview,
+              })
+            : null,
         );
       }
 
@@ -2976,10 +4407,23 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
             hint: tri('任务完成或失败时唤醒小助，让它看结果并向你汇总。', 'Wake Dev Assistant when a task finishes or fails so it can review and report.'),
           }),
           h(SettingsSwitch, {
-            checked: settings.interceptWorkspaceClicks !== false,
-            onChange: (value) => update({ interceptWorkspaceClicks: value }),
-            label: tri('点项目文件夹进入小助', 'Open Dev Assistant when clicking a project folder'),
-            hint: tri('点左侧项目文件夹时进入该项目的小助；原生会话列表保留。', "Clicking a project folder opens that project's Dev Assistant; the native session list stays available."),
+            checked: settings.notifyLeaderOnNeedsInput !== false,
+            onChange: (value) => update({ notifyLeaderOnNeedsInput: value }),
+            label: tri('任务等你处理时通知小助提醒我', 'Notify Dev Assistant when a task needs my input'),
+            hint: tri(
+              '执行会话等审批或等你回答提问时，小助会发一条提示；它只提醒你去处理，不会替你决定，也不会因此自动继续。',
+              'When an execution session is waiting for approval or an answer, Dev Assistant gets a reminder. It only tells you where to go; it does not decide for you or continue on its own.',
+            ),
+          }),
+          // 0.3.0：提醒卡总开关。关掉后只保留任务板/任务详情与侧栏数字徽标。
+          h(SettingsSwitch, {
+            checked: settings.showReminders !== false,
+            onChange: (value) => update({ showReminders: value }),
+            label: tri('显示小助提醒', 'Show Dev Assistant reminders'),
+            hint: tri(
+              '在对话侧与右栏工作台显示提醒卡（任务等你处理、失败或进行中时）。关闭后不再出现提醒卡，侧栏数字徽标、任务板和任务详情都不受影响；随时可以在这里重新打开。',
+              'Show reminder cards in the conversation column and right workbench (when a task needs you, fails, or is running). When off, no reminder cards appear; the sidebar number badge, task board, and task details are unaffected. Re-enable here anytime.',
+            ),
           }),
           h(
             'div',
@@ -3022,7 +4466,13 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
       function WorkbenchTabTitle() {
         const snap = useStore(store);
         const isProject = (snap.snapshot?.scope ?? snap.scope)?.kind === 'project';
-        return h('span', null, isProject ? tri('项目详情', 'Project details') : tri('小助工作台', 'Dev Assistant workbench'));
+        const needs = (snap.snapshot?.tasks ?? []).filter((task) => task.status === 'needs_input' && !task.hidden).length;
+        return h(
+          'span',
+          { 'data-devassistant-workbench-title-needs': needs > 0 ? String(needs) : undefined },
+          isProject ? tri('项目详情', 'Project details') : tri('小助工作台', 'Dev Assistant workbench'),
+          needs > 0 ? h('span', { className: 'devassistant-wb-title-needs' }, ` · ${needs} ${tri('待处理', 'to handle')}`) : null,
+        );
       }
 
       /**
@@ -3161,6 +4611,18 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
 
       function apply(ctx) {
         ctxRef = ctx;
+        // 0.3.1：小助面板激活时接管文件打开；服务若晚于插件就绪，会在面板挂载/轮询中重试。
+        if (typeof ctx.effect === 'function') {
+          ctx.effect(() => {
+            ensureSidebarFileOpenFallback();
+            return () => {
+              disposeSidebarFileOpenFallback();
+              revokeFilePreviewUrl();
+            };
+          });
+        } else {
+          ensureSidebarFileOpenFallback();
+        }
         injectStyles();
         applyEntryVisibility();
         seedRangesFromSettings();
@@ -3308,6 +4770,10 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
             closeSide: closeSideSession,
             openSessionInMain,
             openRightbar: openRightbarTab,
+            // 0.3.1：面板内文件预览（自动化 / 真机冒烟脚本可用）
+            filePreview: () => store.get().filePreview,
+            openFilePreview: openPanelFilePreview,
+            closeFilePreview,
             panelPin: () => ({ ...readPanelPin(), active: panelIsActive() }),
             refresh: () => panelData.load(),
             openMini,
@@ -3320,6 +4786,12 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
             applyEntryVisibility,
             openSettings: openSettingsSection,
             markPluginList: markPluginListDom,
+            runTaskAction,
+            // 0.3.0：提醒忽略状态与总开关（自动化 / 真机冒烟脚本可用）
+            reminderDismissStore,
+            dismissReminder,
+            dismissAllReminders,
+            reminderSignature,
           };
         }
       }

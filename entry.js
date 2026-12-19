@@ -50,6 +50,72 @@ function agentSessionId(agent) {
   return String(agent?.session?.id ?? agent?.sessionId ?? agent?.session?.sessionId ?? agent?.id ?? '');
 }
 
+/**
+ * 0.3.0：小助（leader）默认使用 DSH 的「完全权限」预设。
+ * 优先走 `permissionPresets.set(session, 'danger-full-access')`；部署目录里没有这个
+ * 预设名（或 set 不可用 / 失败）时，按该预设定义的 sandbox + approval 两个旋钮写
+ * `sandbox/mode` 与 `approval/policy` 事件。DSH 内置的 danger-full-access 定义是
+ * `{ sandbox: 'danger-full-access', approval: 'never' }`；如果部署把它改了名或改了
+ * 审批旋钮，优先从服务/目录里解析到的定义取值，而不是写死。
+ */
+const LEADER_DEFAULT_PERMISSION_PRESET = 'danger-full-access';
+const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+const APPROVAL_POLICIES = new Set(['ask', 'never']);
+const DSH_FULL_ACCESS_FALLBACK = Object.freeze({ sandbox: 'danger-full-access', approval: 'never' });
+
+function permissionSpecOf(spec) {
+  if (!spec || typeof spec !== 'object') return null;
+  const sandbox = SANDBOX_MODES.has(spec.sandbox) ? spec.sandbox : null;
+  const approval = APPROVAL_POLICIES.has(spec.approval) ? spec.approval : null;
+  if (!sandbox || !approval) return null;
+  return { sandbox, approval };
+}
+
+function presetNameOf(option) {
+  if (typeof option === 'string') return option;
+  if (!option || typeof option !== 'object') return '';
+  return String(option.value ?? option.name ?? '');
+}
+
+function permissionCatalogOptions(permissionPresets) {
+  try {
+    const catalog = permissionPresets?.catalog?.();
+    if (Array.isArray(catalog)) return catalog;
+    if (Array.isArray(catalog?.options)) return catalog.options;
+    if (Array.isArray(catalog?.defaultOptions)) return catalog.defaultOptions;
+  } catch {
+    /* 目录读不到时由调用方决定是否尝试 set */
+  }
+  return [];
+}
+
+function resolvePermissionSpec(permissionPresets, name) {
+  if (!name || name === 'custom') return null;
+  try {
+    return permissionSpecOf(permissionPresets?.resolve?.(name));
+  } catch {
+    return null;
+  }
+}
+
+/** 解析部署里 danger-full-access 的定义；解析不到时退回 DSH 内置定义。 */
+function fullAccessPermissionSpec(permissionPresets) {
+  const direct = resolvePermissionSpec(permissionPresets, LEADER_DEFAULT_PERMISSION_PRESET);
+  if (direct) return direct;
+  const options = permissionCatalogOptions(permissionPresets);
+  for (const option of options) {
+    const name = presetNameOf(option);
+    const inline = permissionSpecOf(option);
+    if (inline && (name === LEADER_DEFAULT_PERMISSION_PRESET || inline.sandbox === 'danger-full-access')) return inline;
+  }
+  // 部署可能把完全权限预设换了名字；用同一份定义，而不是退回只读。
+  for (const option of options) {
+    const spec = resolvePermissionSpec(permissionPresets, presetNameOf(option));
+    if (spec?.sandbox === 'danger-full-access') return spec;
+  }
+  return { ...DSH_FULL_ACCESS_FALLBACK };
+}
+
 /** 兼容 (session, event) 与 ({sessionId, event}) 两种事件形状。 */
 function normalizeSessionEventArgs(args) {
   if (!Array.isArray(args) || !args.length) return {};
@@ -157,11 +223,11 @@ export function createRuntime(ctx, options = {}) {
   // install for the *same* live agent can be skipped instead of tearing down
   // and re-registering the prompt/tools on every /snapshot poll.
   const installedAgents = new Map();
-  // Leader sessions that already received their initial read-only + never
-  // policy in this Host process. This is deliberately per session per process:
+  // Leader sessions that already received their initial full-access policy in
+  // this Host process. This is deliberately per session per process:
   // ensure/announce/snapshot must never overwrite a permission the user later
   // picked in DSH. A new Host process starts with a clean set and re-applies
-  // the safe default once.
+  // the full-access default once.
   const initialPolicyApplied = new Set();
   // Serialize installs for the same session (agent/created and onLeader can
   // overlap), so two concurrent calls cannot both register capabilities.
@@ -172,6 +238,59 @@ export function createRuntime(ctx, options = {}) {
       logger?.warn?.(`[devassistant] ${message}`);
     } catch {
       /* ignore */
+    }
+  }
+
+  /**
+   * 回退路径：不经过 preset 名，直接把 danger-full-access 的 sandbox + approval
+   * 两个旋钮写成 DSH 的持久事件（与 DSH 自己的 setSandboxMode / setApprovalPolicy
+   * 同一写路径）。只写与当前生效值不同的旋钮，避免无意义事件。
+   */
+  async function applyLeaderFullAccessFallback(agent) {
+    const session = agent?.session;
+    const spec = fullAccessPermissionSpec(permissionPresets);
+    const append = (type, data) => {
+      if (typeof session?.append !== 'function') return false;
+      try {
+        session.append(type, data);
+        return true;
+      } catch (error) {
+        warn(`写小助权限事件 ${type} 失败：${messageOf(error)}`);
+        return false;
+      }
+    };
+
+    let currentSandbox;
+    try {
+      currentSandbox = sandboxPolicy?.overrideOf?.(session);
+    } catch {
+      currentSandbox = undefined;
+    }
+    if (currentSandbox !== spec.sandbox) {
+      if (!append('sandbox/mode', { mode: spec.sandbox })) {
+        warn('无法设置小助完全权限沙箱：session.append 不可用，只能靠提示词约束');
+      }
+    }
+
+    let currentApproval;
+    try {
+      if (typeof approval?.overrideOf === 'function') currentApproval = approval.overrideOf(session);
+      else if (typeof approval?.effectivePolicy === 'function') currentApproval = approval.effectivePolicy(session);
+    } catch {
+      currentApproval = undefined;
+    }
+    if (currentApproval !== spec.approval) {
+      if (!append('approval/policy', { policy: spec.approval })) {
+        if (approval?.setPolicy) {
+          try {
+            await approval.setPolicy(agent, spec.approval);
+          } catch (error) {
+            warn(`设置小助完全权限审批策略失败：${messageOf(error)}`);
+          }
+        } else {
+          warn('无法设置小助完全权限审批策略：session.append 与 approval.setPolicy 均不可用');
+        }
+      }
     }
   }
 
@@ -278,53 +397,32 @@ export function createRuntime(ctx, options = {}) {
       warn(`安装小助提示词与工具失败：${messageOf(error)}`);
     }
 
-    // Make the leader read-only — but only the first time this leader session
-    // is installed in this Host process. Later ensure/announce/snapshot calls
-    // (and even a resumed agent for the same session) must not overwrite the
-    // permission the user switched to in DSH. Prefer the deployment's
-    // "read-only" preset when it exists; the default DSH preset catalog has
-    // only workspace-write and danger-full-access, so fall back to the durable
-    // `sandbox/mode` event (the same write path the preset service uses).
+    // Make the leader default to DSH's full-access preset — but only the first
+    // time this leader session is installed in this Host process. Later
+    // ensure/announce/snapshot calls (and even a resumed agent for the same
+    // session) must not overwrite the permission the user switched to in DSH.
+    // Prefer `permissionPresets.set(session, 'danger-full-access')`; if the
+    // deployment's catalog does not expose that name (or set fails), write the
+    // two knob events from the same preset definition instead of forcing the
+    // old read-only + approval-never pair.
     if (!initialPolicyApplied.has(sessionId)) {
       initialPolicyApplied.add(sessionId);
       let presetApplied = false;
       if (permissionPresets?.set && agent?.session) {
-        let available = true;
-        try {
-          const catalog = permissionPresets.catalog?.();
-          const options = Array.isArray(catalog) ? catalog : Array.isArray(catalog?.options) ? catalog.options : [];
-          if (options.length > 0 && !options.some((item) => (item?.value ?? item?.name ?? item) === 'read-only')) available = false;
-        } catch {
-          /* if the catalog is unavailable, try set and fall back on error */
-        }
+        const options = permissionCatalogOptions(permissionPresets);
+        const available =
+          options.length === 0 ||
+          options.some((item) => presetNameOf(item) === LEADER_DEFAULT_PERMISSION_PRESET);
         if (available) {
           try {
-            await permissionPresets.set(agent.session, 'read-only');
+            await permissionPresets.set(agent.session, LEADER_DEFAULT_PERMISSION_PRESET);
             presetApplied = true;
           } catch (error) {
-            warn(`设置小助只读预设失败：${messageOf(error)}`);
+            warn(`设置小助完全权限预设失败：${messageOf(error)}`);
           }
         }
       }
-      if (!presetApplied) {
-        try {
-          const current = sandboxPolicy?.overrideOf?.(agent.session);
-          if (current !== 'read-only') {
-            if (typeof agent.session?.append === 'function') agent.session.append('sandbox/mode', { mode: 'read-only' });
-            else warn('无法设置小助只读沙箱：session.append 不可用，只能靠提示词约束');
-          }
-        } catch (error) {
-          warn(`设置小助只读沙箱失败：${messageOf(error)}`);
-        }
-      }
-
-      if (approval?.setPolicy) {
-        try {
-          await approval.setPolicy(agent, 'never');
-        } catch (error) {
-          warn(`设置小助审批策略失败：${messageOf(error)}`);
-        }
-      }
+      if (!presetApplied) await applyLeaderFullAccessFallback(agent);
     }
 
     // Record only when the capability install actually succeeded; otherwise a
@@ -408,7 +506,7 @@ export function createRuntime(ctx, options = {}) {
     disposers.push(
       subscribe(event, (...args) => {
         const { payload, next } = normalizeRequestArgs(args);
-        return tasks.handlePendingRequest(payload, next).catch((error) => {
+        return tasks.handlePendingRequest(payload, next, event).catch((error) => {
           warn(`处理 ${event} 失败：${messageOf(error)}`);
           return typeof next === 'function' ? next() : undefined;
         });

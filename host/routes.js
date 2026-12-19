@@ -89,6 +89,7 @@ async function readBody(request) {
 
 function statusForCode(code) {
   if (code === 'bad-request' || code === 'invalid-scope') return 400;
+  if (code === 'task-action-failed') return 409;
   if (code === 'not-found' || code === 'task-not-found' || code === 'workspace-not-found') return 404;
   if (code === 'unavailable') return 503;
   return 500;
@@ -226,9 +227,11 @@ export function createDevAssistantRoutes(runtime) {
       project: project ? { id: project.id, title: project.title, path: project.path } : null,
       conversation,
       tasks,
+      counts: runtime.tasks.badge(),
+      /** 0.3.0：本次范围的状态分组计数（已完成 / 进行中 / 等你处理 / 失败 / 已停止）。 */
+      taskCounts: runtime.tasks.countsOf(scope),
       settings,
       presets: runtime.settings.presets(),
-      counts: runtime.tasks.badge(),
       globalWorkspaceId: runtime.leaders.getGlobalWorkspaceId(),
       leaders: leaderSessionIds(),
       workspaces: list,
@@ -272,14 +275,40 @@ export function createDevAssistantRoutes(runtime) {
     return { ok: true, settings, presets: runtime.settings.presets(), enabled: scopeFlags(settings) };
   }
 
+  /**
+   * 0.3.0：任务卡的「操作」统一入口。
+   * - cancel：取消执行会话（原有）
+   * - rework：向执行会话追加纠错/返工指令（复用同一会话）
+   * - redispatch：旧任务停止 + 新建执行会话重新派活
+   * - hide / unhide：在任务板默认视图里隐藏 / 恢复（数据保留）
+   */
   async function handleTask(body) {
     const taskId = String(body?.taskId ?? '').trim();
     const action = String(body?.action ?? '').trim();
     if (!taskId) throw codedError('bad-request', 'taskId 不能为空');
-    if (action !== 'cancel') throw codedError('bad-request', 'action 目前只支持 cancel');
-    const result = await runtime.tasks.cancelTask(taskId);
-    if (!result.ok) throw codedError('task-not-found', result.error);
-    return { ok: true, taskId };
+    if (action === 'cancel') {
+      const result = await runtime.tasks.cancelTask(taskId);
+      if (!result.ok) throw codedError(result.error === '任务不存在' ? 'task-not-found' : 'task-action-failed', result.error);
+      return { ok: true, taskId, action };
+    }
+    if (action === 'rework') {
+      const instructions = body?.instructions ?? body?.message ?? '';
+      if (!String(instructions).trim()) throw codedError('bad-request', '请填写纠错指令');
+      const result = await runtime.tasks.reworkTask(taskId, instructions, body?.mode === 'steer' ? 'steer' : 'queue');
+      if (!result.ok) throw codedError(result.error === '任务不存在' ? 'task-not-found' : 'task-action-failed', result.error);
+      return { ok: true, taskId, action, reworkCount: result.reworkCount ?? 0 };
+    }
+    if (action === 'redispatch') {
+      const result = await runtime.tasks.redispatchTask(taskId, body?.instructions ?? body?.message ?? '');
+      if (!result.ok) throw codedError(result.error === '任务不存在' ? 'task-not-found' : 'task-action-failed', result.error);
+      return { ok: true, oldTaskId: taskId, taskId: result.taskId, action, sessionId: result.sessionId ?? null };
+    }
+    if (action === 'hide' || action === 'unhide') {
+      const result = runtime.tasks.setHidden(taskId, action === 'hide');
+      if (!result.ok) throw codedError('task-not-found', result.error);
+      return { ok: true, taskId, action, hidden: result.hidden };
+    }
+    throw codedError('bad-request', `不支持的 action：${action || '(空)'}（支持 cancel / rework / redispatch / hide / unhide）`);
   }
 
   async function handleBadge() {

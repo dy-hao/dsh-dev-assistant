@@ -253,8 +253,9 @@ test('0.2.6 交互工具 guard：只放行 ask_user_question，审批/旧版交�
   assert.equal(typeof guard, 'function');
   assert.equal(guard({ name: 'ask_user_question' }), undefined);
   assert.equal(guard({ name: 'read' }), undefined);
-  assert.match(guard({ name: 'request_approval' }), /never/);
-  assert.match(guard({ name: 'confirm_action' }), /never/);
+  assert.match(guard({ name: 'request_approval' }), /不能调用/);
+  assert.match(guard({ name: 'confirm_action' }), /不能调用/);
+  assert.match(guard({ name: 'request_approval' }), /当前会话生效的策略/);
   assert.match(guard({ name: 'ask_user' }), /不能调用/);
   assert.match(guard({ name: 'user_questions' }), /不能调用/);
   assert.match(guard({ name: 'request_user_input' }), /不能调用/);

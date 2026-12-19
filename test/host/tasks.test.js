@@ -372,7 +372,13 @@ test('approval/request：进入 needs_input 且不唤醒；settle 后回到 runn
   assert.equal(ctx.tasks.get(task.id).pendingRequests, 0);
 
   await ctx.scheduler.advance(5000);
-  assert.equal(ctx.fake.state.followups.length, 0);
+  // 0.3.0：needs_input 会补发一条「待处理」提示（专用 source，不等同于任务结束汇总）。
+  // 它不增加 reportedSeq、不会把任务算作已汇报，只提醒用户去处理。
+  const notices = ctx.fake.state.followups.filter((item) => item.message?.source?.kind === 'devassistant-pending');
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].message.content[0].text, /等你处理/);
+  assert.equal(ctx.tasks.get(task.id).reportedSeq, 0);
+  assert.equal(ctx.fake.state.followups.filter((item) => item.message?.source?.kind === 'devassistant-task').length, 0);
 });
 
 test('need_input 状态在面板可见为未读，snapshot 后清零', async () => {
@@ -532,4 +538,219 @@ test('任务索引持久化，重建后仍可读', async () => {
   assert.equal(ctx.store.read().tasks.length, 1);
   assert.equal(ctx.store.read().tasks[0].id, task.id);
   assert.equal(ctx.store.read().tasks[0].workerSessionId, task.workerSessionId);
+});
+
+/* ------------------------------ 0.3.0：P2 等你处理可见 ------------------------------ */
+
+test('0.3.0 P2：needs_input 时给 leader 发待处理提示（含类型），不置 pendingReport 不增加 reportedSeq', async () => {
+  const ctx = setup();
+  const task = await createOne(ctx);
+  ctx.fake.ensureAgent('leader1');
+  ctx.fake.state.followups.length = 0;
+
+  // 审批挂起
+  let release;
+  const pending = ctx.tasks.handlePendingRequest(
+    { sessionId: task.workerSessionId, requestId: 'req-appr', toolName: 'bash' },
+    () => new Promise((resolve) => {
+      release = () => resolve('allowed');
+    }),
+  );
+  await flush();
+  assert.equal(ctx.tasks.get(task.id).status, 'needs_input');
+  const publicTask = ctx.tasks.snapshot({ kind: 'global' })[0];
+  assert.equal(publicTask.pendingRequests, 1);
+  assert.equal(publicTask.pendingRequestType, 'approval');
+
+  const notices = ctx.fake.state.followups.filter((item) => item.message?.source?.kind === 'devassistant-pending');
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].message.content[0].text, /加导出/);
+  assert.match(notices[0].message.content[0].text, /等待审批/);
+  assert.equal(ctx.tasks.get(task.id).reportedSeq, 0);
+
+  release();
+  await pending;
+  assert.equal(ctx.tasks.get(task.id).status, 'running');
+  // 回到 running 后再进入 needs_input（另一个请求）应再发一条；同一次挂起期间重复进入不重复发
+  let release2;
+  const pending2 = ctx.tasks.handlePendingRequest(
+    { sessionId: task.workerSessionId, requestId: 'req-q', questions: [{ id: 'q1', question: '继续吗？' }] },
+    () => new Promise((resolve) => {
+      release2 = () => resolve({ answers: [] });
+    }),
+  );
+  await flush();
+  assert.equal(ctx.tasks.toPublic(ctx.tasks.get(task.id)).pendingRequestType, 'user_question');
+  const notices2 = ctx.fake.state.followups.filter((item) => item.message?.source?.kind === 'devassistant-pending');
+  assert.equal(notices2.length, 2);
+  assert.match(notices2[1].message.content[0].text, /等待你回答/);
+  release2();
+  await pending2;
+});
+
+test('0.3.0 P2：leader 不在线时不唤醒（不 resolveAgent）也不报错', async () => {
+  const ctx = setup();
+  const task = await createOne(ctx);
+  // 没有 ensureAgent('leader1')：leader 不在线
+  let release;
+  const pending = ctx.tasks.handlePendingRequest(
+    { sessionId: task.workerSessionId, requestId: 'req-offline' },
+    () => new Promise((resolve) => {
+      release = () => resolve('ok');
+    }),
+  );
+  await flush();
+  assert.equal(ctx.tasks.get(task.id).status, 'needs_input');
+  // fake 的 resolveAgent 会创建 agent；这里必须没有被调用（否则 leader 会被唤起）
+  assert.equal(ctx.fake.state.agents.has('leader1'), false);
+  assert.equal(ctx.fake.state.followups.length, 0);
+  release();
+  await pending;
+});
+
+test('0.3.0 P2：关闭“等你处理时通知小助”后不发提示', async () => {
+  const ctx = setup({ notifyLeaderOnNeedsInput: false });
+  const task = await createOne(ctx);
+  ctx.fake.ensureAgent('leader1');
+  ctx.fake.state.followups.length = 0;
+  await ctx.tasks.handlePendingRequest({ sessionId: task.workerSessionId, requestId: 'r1' }, async () => 'ok');
+  await flush();
+  assert.equal(ctx.fake.state.followups.filter((item) => item.message?.source?.kind === 'devassistant-pending').length, 0);
+});
+
+test('0.3.0 P4：countsOf 按状态分组计数', async () => {
+  const ctx = setup();
+  const running = await createOne(ctx);
+  const done = await createOne(ctx, { drafts: [{ title: '已完成任务', prompt: 'p2' }] });
+  const failed = await createOne(ctx, { drafts: [{ title: '失败任务', prompt: 'p3' }] });
+  const needs = await createOne(ctx, { drafts: [{ title: '待你处理', prompt: 'p4' }] });
+  await ctx.tasks.handleSessionEvent({ sessionId: done.workerSessionId, event: { type: 'turn/end', reason: 'completed' } });
+  await ctx.tasks.handleSessionEvent({ sessionId: failed.workerSessionId, event: { type: 'turn/end', reason: 'error', error: { message: 'boom' } } });
+  let release;
+  const pending = ctx.tasks.handlePendingRequest({ sessionId: needs.workerSessionId, requestId: 'r1' }, () => new Promise((resolve) => {
+    release = () => resolve('ok');
+  }));
+  await flush();
+
+  const counts = ctx.tasks.countsOf({ kind: 'global' });
+  assert.equal(counts.total, 4);
+  assert.equal(counts.running, 1);
+  assert.equal(counts.done, 1);
+  assert.equal(counts.failed, 1);
+  assert.equal(counts.needsInput, 1);
+  assert.equal(counts.cancelled, 0);
+  assert.equal(counts.inProgress, 1);
+  assert.equal(counts.finished, 1);
+  assert.equal(counts.notStarted, 1);
+  assert.equal(running.status, 'running');
+
+  release();
+  await pending;
+  assert.equal(ctx.tasks.countsOf({ kind: 'global' }).needsInput, 0);
+  assert.equal(ctx.tasks.countsOf({ kind: 'global' }).running, 2);
+});
+
+/* ------------------------------ 0.3.0：P3 理解不对的出口 ------------------------------ */
+
+test('0.3.0 P3：reworkTask 向执行会话追加纠错指令并重新激活已结束任务', async () => {
+  const ctx = setup();
+  const task = await createOne(ctx);
+  ctx.fake.ensureAgent('leader1');
+  await ctx.tasks.handleSessionEvent({ sessionId: task.workerSessionId, event: { type: 'turn/end', reason: 'completed' } });
+  await flush();
+  assert.equal(ctx.tasks.get(task.id).status, 'done');
+
+  ctx.fake.ensureAgent(task.workerSessionId);
+  ctx.fake.state.followups.length = 0;
+  const result = await ctx.tasks.reworkTask(task.id, '不是导出 CSV，是 TSV；另外补一个按钮');
+  assert.equal(result.ok, true);
+  assert.equal(result.reworkCount, 1);
+  assert.equal(ctx.tasks.get(task.id).status, 'running');
+  assert.equal(ctx.tasks.get(task.id).finishedAt, 0);
+  assert.equal(ctx.fake.state.followups.length, 1);
+  const msg = ctx.fake.state.followups[0].message;
+  assert.equal(msg.source.kind, 'devassistant-task');
+  assert.match(msg.content[0].text, /不是导出 CSV/);
+  assert.match(msg.content[0].text, /纠错/);
+  // 不新建任务
+  assert.equal(ctx.tasks.all().length, 1);
+});
+
+test('0.3.0 P3：redispatchTask 停止旧任务并在新会话重新派活', async () => {
+  const ctx = setup();
+  const task = await createOne(ctx);
+  ctx.fake.ensureAgent('leader1');
+  ctx.fake.state.cancels.length = 0;
+  const result = await ctx.tasks.redispatchTask(task.id, '这次只改 README 的第一节');
+  assert.equal(result.ok, true);
+  assert.notEqual(result.taskId, task.id);
+  const oldTask = ctx.tasks.get(task.id);
+  const newTask = ctx.tasks.get(result.taskId);
+  assert.equal(oldTask.status, 'cancelled');
+  assert.equal(oldTask.redispatchTo, newTask.id);
+  assert.equal(newTask.status, 'running');
+  assert.ok(newTask.workerSessionId);
+  assert.notEqual(newTask.workerSessionId, task.workerSessionId);
+  assert.equal(ctx.tasks.all().length, 2);
+  const lastPrompt = ctx.fake.state.prompts.at(-1);
+  assert.equal(lastPrompt.sessionId, newTask.workerSessionId);
+  assert.equal(lastPrompt.content[0].text, '这次只改 README 的第一节');
+  // 旧任务被取消（执行会话 cancel 被调用）
+  assert.equal(ctx.fake.state.cancels.includes(task.workerSessionId), true);
+});
+
+test('0.3.0 P3：hide/unhide 只影响默认视图，数据保留', async () => {
+  const ctx = setup();
+  const task = await createOne(ctx);
+  const hidden = ctx.tasks.setHidden(task.id, true);
+  assert.equal(hidden.ok, true);
+  assert.equal(ctx.tasks.get(task.id).hidden, true);
+  assert.equal(ctx.tasks.snapshot({ kind: 'global' })[0].hidden, true);
+  assert.equal(ctx.tasks.all().length, 1);
+  ctx.tasks.setHidden(task.id, false);
+  assert.equal(ctx.tasks.snapshot({ kind: 'global' })[0].hidden, false);
+});
+
+test('0.3.0 W3：取消后迟到 turn/start 不把任务改回 running', async () => {
+  const ctx = setup();
+  const task = await createOne(ctx);
+  ctx.fake.ensureAgent('leader1');
+  await ctx.tasks.cancelTask(task.id);
+  assert.equal(ctx.tasks.get(task.id).status, 'cancelled');
+  await ctx.tasks.handleSessionEvent({ sessionId: task.workerSessionId, event: { type: 'turn/start' } });
+  assert.equal(ctx.tasks.get(task.id).status, 'cancelled');
+});
+
+test('0.3.0 P2：待处理类型优先按事件名判定，payload 缺少 questions/toolName 也能区分', async () => {
+  const ctx = setup();
+  const task = await createOne(ctx);
+  let release;
+  const pending = ctx.tasks.handlePendingRequest(
+    { sessionId: task.workerSessionId, requestId: 'req-by-event' },
+    () => new Promise((resolve) => {
+      release = () => resolve('ok');
+    }),
+    'user-questions/request',
+  );
+  await flush();
+  const publicTask = ctx.tasks.toPublic(ctx.tasks.get(task.id));
+  assert.equal(publicTask.pendingRequestType, 'user_question');
+  assert.equal(publicTask.pendingRequests, 1);
+
+  // 同样的 payload 由 approval 事件触发时应识别为审批
+  release();
+  await pending;
+  let release2;
+  const pending2 = ctx.tasks.handlePendingRequest(
+    { sessionId: task.workerSessionId, requestId: 'req-by-approval' },
+    () => new Promise((resolve) => {
+      release2 = () => resolve('approved');
+    }),
+    'approval/request',
+  );
+  await flush();
+  assert.equal(ctx.tasks.toPublic(ctx.tasks.get(task.id)).pendingRequestType, 'approval');
+  release2();
+  await pending2;
+  assert.equal(ctx.tasks.get(task.id).status, 'running');
 });

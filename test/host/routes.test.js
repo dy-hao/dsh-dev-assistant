@@ -87,6 +87,8 @@ test('settings：默认值、patch 持久化与预设目录', async () => {
     globalScopeEnabled: true,
     projectScopeEnabled: true,
     pluginListIcon: true,
+    notifyLeaderOnNeedsInput: true,
+    showReminders: true,
   });
   assert.deepEqual(read.body.enabled, { globalEnabled: true, projectEnabled: true, enabled: true });
   assert.deepEqual(read.body.presets, [
@@ -95,11 +97,13 @@ test('settings：默认值、patch 持久化与预设目录', async () => {
   ]);
 
   const patched = await fake.callRoute('/api/devassistant/settings', {
-    patch: { notifyLeaderOnTaskEnd: false, workerPermissionPreset: 'read-only' },
+    patch: { notifyLeaderOnTaskEnd: false, workerPermissionPreset: 'read-only', showReminders: false },
   });
   assert.equal(patched.body.settings.notifyLeaderOnTaskEnd, false);
   assert.equal(patched.body.settings.workerPermissionPreset, 'read-only');
+  assert.equal(patched.body.settings.showReminders, false);
   assert.equal(runtime.settings.read().notifyLeaderOnTaskEnd, false);
+  assert.equal(runtime.settings.read().showReminders, false);
 
   const invalid = await fake.callRoute('/api/devassistant/settings', { patch: 'nope' });
   assert.equal(invalid.status, 400);
@@ -180,10 +184,17 @@ test('settings：0.2.4 旧 settings.json 向后兼容 —— 旧用户保留项�
   const persisted = JSON.parse(fs.readFileSync(oldUser.paths.settingsFile, 'utf8'));
   assert.equal(persisted.projectScopeEnabled, false);
 
-  // 关掉「点文件夹进小助」且没有项目记录的旧用户：默认不含项目入口
+  // 关掉「点文件夹进小助」的旧用户（0.2.4 只有 interceptWorkspaceClicks）→ 升级后行为保持：
+  // 点文件夹不再进小助（projectScopeEnabled 由旧开关推出为 false）。
   const minimal = await createRuntimeHarness({ settings: { interceptWorkspaceClicks: false } });
   const minimalRead = await minimal.fake.callRoute('/api/devassistant/settings', {});
-  assert.equal(minimalRead.body.settings.projectScopeEnabled, true, '新用户仍保持默认全开；隐藏是用户主动选择');
+  assert.equal(minimalRead.body.settings.interceptWorkspaceClicks, false);
+  assert.equal(minimalRead.body.settings.projectScopeEnabled, false);
+
+  // 新装用户（没有任何旧字段）仍保持默认全开；隐藏是用户主动选择
+  const fresh = await createRuntimeHarness();
+  const freshRead = await fresh.fake.callRoute('/api/devassistant/settings', {});
+  assert.equal(freshRead.body.settings.projectScopeEnabled, true, '新用户仍保持默认全开；隐藏是用户主动选择');
 });
 
 test('task：取消任务并返回错误码', async () => {
@@ -208,6 +219,96 @@ test('task：取消任务并返回错误码', async () => {
 
   const badAction = await fake.callRoute('/api/devassistant/task', { taskId, action: 'delete' });
   assert.equal(badAction.status, 400);
+});
+
+test('task：rework / redispatch / hide / unhide 动作与错误码', async () => {
+  const { fake, runtime } = await createRuntimeHarness({ workspaces: [{ id: 'ws_demo', title: 'Demo', path: '/tmp/demo' }] });
+  const leader = await runtime.leaders.ensureProject('ws_demo');
+  const results = await runtime.tasks.createTasks({
+    leaderSessionId: leader.sessionId,
+    scope: 'project',
+    workspaceId: 'ws_demo',
+    drafts: [{ title: '导出', prompt: 'p' }],
+  });
+  const taskId = results[0].taskId;
+  const workerSessionId = results[0].sessionId;
+  fake.ensureAgent(workerSessionId);
+
+  // rework：空指令 → 400
+  const empty = await fake.callRoute('/api/devassistant/task', { taskId, action: 'rework', instructions: '   ' });
+  assert.equal(empty.status, 400);
+  assert.equal(empty.body.error.code, 'bad-request');
+
+  const reworked = await fake.callRoute('/api/devassistant/task', { taskId, action: 'rework', instructions: '导出成 TSV' });
+  assert.equal(reworked.status, 200);
+  assert.equal(reworked.body.ok, true);
+  assert.equal(reworked.body.action, 'rework');
+  assert.equal(reworked.body.reworkCount, 1);
+  assert.equal(fake.state.followups.length, 1);
+  assert.match(fake.state.followups[0].message.content[0].text, /导出成 TSV/);
+
+  // rework 不存在的任务 → 404
+  const missingRework = await fake.callRoute('/api/devassistant/task', { taskId: 'nope', action: 'rework', instructions: 'x' });
+  assert.equal(missingRework.status, 404);
+  assert.equal(missingRework.body.error.code, 'task-not-found');
+
+  // hide / unhide
+  const hidden = await fake.callRoute('/api/devassistant/task', { taskId, action: 'hide' });
+  assert.equal(hidden.status, 200);
+  assert.equal(hidden.body.action, 'hide');
+  assert.equal(hidden.body.hidden, true);
+  assert.equal(runtime.tasks.get(taskId).hidden, true);
+  const unhidden = await fake.callRoute('/api/devassistant/task', { taskId, action: 'unhide' });
+  assert.equal(unhidden.status, 200);
+  assert.equal(unhidden.body.action, 'unhide');
+  assert.equal(unhidden.body.hidden, false);
+  assert.equal(runtime.tasks.get(taskId).hidden, false);
+
+  // redispatch：旧任务停止，新任务在新执行会话
+  const redispatched = await fake.callRoute('/api/devassistant/task', { taskId, action: 'redispatch', instructions: '重来一遍只改 README' });
+  assert.equal(redispatched.status, 200);
+  assert.equal(redispatched.body.ok, true);
+  assert.notEqual(redispatched.body.taskId, taskId);
+  assert.equal(redispatched.body.oldTaskId, taskId);
+  assert.equal(runtime.tasks.get(taskId).status, 'cancelled');
+  const newTask = runtime.tasks.get(redispatched.body.taskId);
+  assert.equal(newTask.status, 'running');
+  assert.notEqual(newTask.workerSessionId, workerSessionId);
+  assert.equal(fake.state.prompts.at(-1).content[0].text, '重来一遍只改 README');
+
+  const bad = await fake.callRoute('/api/devassistant/task', { taskId, action: 'bogus' });
+  assert.equal(bad.status, 400);
+  // 不支持的动作要明确列出当前 Host 支持哪些 action，避免「隐藏」被旧提示误导。
+  assert.equal(bad.body.error.code, 'bad-request');
+  assert.match(bad.body.error.message, /不支持的 action/);
+  assert.match(bad.body.error.message, /cancel \/ rework \/ redispatch \/ hide \/ unhide/);
+});
+
+test('0.3.0 snapshot：taskCounts 分组计数与 needs_input 类型', async () => {
+  const { fake, runtime } = await createRuntimeHarness({ workspaces: [{ id: 'ws_demo', title: 'Demo', path: '/tmp/demo' }] });
+  const leader = await runtime.leaders.ensureProject('ws_demo');
+  const results = await runtime.tasks.createTasks({
+    leaderSessionId: leader.sessionId,
+    scope: 'project',
+    workspaceId: 'ws_demo',
+    drafts: [{ title: '导出', prompt: 'p' }],
+  });
+  let release;
+  const pending = runtime.tasks.handlePendingRequest(
+    { sessionId: results[0].sessionId, requestId: 'r1', toolName: 'bash' },
+    () => new Promise((resolve) => {
+      release = () => resolve('ok');
+    }),
+  );
+  await flush();
+  const snap = await fake.callRoute('/api/devassistant/snapshot', { scope: { kind: 'project', workspaceId: 'ws_demo' } });
+  assert.equal(snap.body.taskCounts.total, 1);
+  assert.equal(snap.body.taskCounts.needsInput, 1);
+  assert.equal(snap.body.taskCounts.running, 0);
+  assert.equal(snap.body.tasks[0].pendingRequestType, 'approval');
+  assert.equal(snap.body.tasks[0].pendingRequests, 1);
+  release();
+  await pending;
 });
 
 test('badge：未读/运行中/等待处理计数与项目快照', async () => {

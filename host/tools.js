@@ -29,7 +29,7 @@ const MAX_UNDERSTANDING_CHARS = 400;
 export const ASK_USER_TOOL_NAME = 'ask_user_question';
 export const ASK_USER_TOOL_NAMES = [ASK_USER_TOOL_NAME];
 
-/** 审批 / 确认类工具：小助的审批固定为 never，永远拒绝。 */
+/** 审批 / 确认类工具：小助不能直接调用；审批由 DSH 按当前会话生效的策略处理。 */
 export const APPROVAL_TOOL_NAMES = ['request_approval', 'confirm_action'];
 
 /**
@@ -215,8 +215,8 @@ export function registerPromptSection(agentCtx, { id, content }, logger = consol
  *
  * 0.2.6：只精确放行当前 DSH 实际提供的提问工具（ask_user_question）；审批/确认类
  * 以及旧版/别版的交互工具名继续拒绝。guard 只注册在小助 leader 的 agent
- * 作用域，不影响 worker 会话；审批策略仍由 approval.setPolicy(agent, 'never')
- * 固定，不因为放行提问工具而放宽任何审批。
+ * 作用域，不影响 worker 会话；审批策略由 DSH 按当前会话生效值处理，插件不再
+ * 把它固定为 never，也不因为放行提问工具而放宽任何审批。
  */
 export function restrictInteractiveTools(
   agentCtx,
@@ -235,7 +235,7 @@ export function restrictInteractiveTools(
       const name = exec?.name ?? exec?.toolName;
       if (typeof name !== 'string' || !denied.has(name)) return undefined;
       return APPROVAL_TOOL_NAMES.includes(name)
-        ? `小助的审批固定为 never（不请求审批），不能调用审批/确认类工具：${name}。`
+        ? `小助不能调用审批/确认类工具：${name}；审批由 DSH 按当前会话生效的策略处理。`
         : `小助只允许使用当前 DSH 实际提供的提问工具（${allowedQuestionNames.join(' / ')}），不能调用其他交互式提问/输入工具：${name}。`;
     });
     return true;

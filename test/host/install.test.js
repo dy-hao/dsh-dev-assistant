@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { flush, createRuntimeHarness } from './support/fake.js';
 
-test('installLeaderAgent：全局小助拿到提示词、8 个工具、只读与审批策略', async () => {
+test('installLeaderAgent：全局小助拿到提示词、8 个工具、默认完全权限', async () => {
   const { fake, runtime } = await createRuntimeHarness();
   const leader = await runtime.leaders.ensureGlobal();
   const agent = fake.ensureAgent(leader.sessionId);
@@ -16,7 +16,9 @@ test('installLeaderAgent：全局小助拿到提示词、8 个工具、只读与
   assert.equal(record.promptSections[0].order, 450);
   assert.match(record.promptSections[0].text, /小助/);
   assert.match(record.promptSections[0].text, /全局/);
-  assert.match(record.promptSections[0].text, /只读/);
+  assert.match(record.promptSections[0].text, /当前生效的权限/);
+  assert.match(record.promptSections[0].text, /默认「完全权限」/);
+  assert.doesNotMatch(record.promptSections[0].text, /你的会话是只读的/);
   assert.match(record.promptSections[0].text, /USER\.md/);
 
   assert.equal(record.tools.length, 8);
@@ -37,8 +39,11 @@ test('installLeaderAgent：全局小助拿到提示词、8 个工具、只读与
   assert.equal(record.tools.every((tool) => tool.output && typeof tool.output.render === 'function'), true);
   assert.equal(record.tools.every((tool) => tool.output.schema?.type === 'object'), true);
 
-  assert.equal(fake.state.permissionSets.at(-1).name, 'read-only');
-  assert.equal(fake.state.approvalPolicies.at(-1).policy, 'never');
+  // 默认 fake 目录没有 danger-full-access：按 DSH 内置完全权限定义回退到两个旋钮事件。
+  assert.equal(fake.state.permissionSets.length, 0);
+  const permission = fake.permissionOf(leader.sessionId);
+  assert.equal(permission.sandbox, 'danger-full-access');
+  assert.equal(permission.approval, 'never');
 
   // 0.2.6：提示词要求信息不足时用提问工具给出 2–4 个选项并等回答。
   assert.match(record.promptSections[0].text, /ask_user_question/);
@@ -54,7 +59,7 @@ test('installLeaderAgent：全局小助拿到提示词、8 个工具、只读与
   for (const name of ['request_approval', 'confirm_action', 'ask_user', 'user_questions', 'request_user_input']) {
     assert.match(record.guards[0]({ name }), /不能调用/);
   }
-  assert.match(record.guards[0]({ name: 'request_approval' }), /never/);
+  assert.match(record.guards[0]({ name: 'request_approval' }), /不能调用/);
   assert.equal(record.guards[0]({ name: 'read' }), undefined);
 });
 
@@ -73,7 +78,7 @@ test('installLeaderAgent：agent 看不到提问工具时，提示词如实退�
   assert.match(prompt, /等用户回答/);
   assert.equal(prompt.includes('ask_user_question'), false);
   // 即使 preset 没装这个工具，guard 的拒绝边界不变：审批类仍被拒绝。
-  assert.match(agent.record.guards[0]({ name: 'request_approval' }), /never/);
+  assert.match(agent.record.guards[0]({ name: 'request_approval' }), /不能调用/);
 });
 
 test('installLeaderAgent：项目小助拿到 8 个工具（含项目记忆），提示词含项目路径', async () => {
@@ -142,8 +147,17 @@ test('dispose 清理提示词与工具注册', async () => {
   assert.equal(agent.record.tools.length, 0);
 });
 
-test('部署没有 read-only 预设时退回 sandbox/mode 事件', async () => {
+test('部署目录没有 danger-full-access 时，按它的预设定义写 sandbox/mode + approval/policy 事件', async () => {
   const { fake, runtime } = await createRuntimeHarness();
+  fake.configurePermissionPresets(
+    [
+      { value: 'default', sandbox: 'workspace-write', approval: 'ask' },
+      { value: 'danger-full-access', sandbox: 'danger-full-access', approval: 'ask' },
+    ],
+    { defaultPreset: 'default' },
+  );
+  // 目录里不暴露 danger-full-access，但服务仍能解析它的定义：回退应按定义写
+  // approval=ask，而不是写死成旧版的只读 + never。
   fake.services.permissionPresets.catalog = () => ({
     options: [{ value: 'default', name: '默认' }],
     defaultOptions: [],
@@ -157,13 +171,17 @@ test('部署没有 read-only 预设时退回 sandbox/mode 事件', async () => {
 
   const installed = await runtime.installLeaderAgent(agent);
   assert.equal(installed, true);
-  assert.deepEqual(events.filter((event) => event.type === 'sandbox/mode').map((event) => event.data.mode), ['read-only']);
+  assert.deepEqual(events.map((event) => event.type), ['sandbox/mode', 'approval/policy']);
+  assert.deepEqual(events.map((event) => event.data.mode ?? event.data.policy), ['danger-full-access', 'ask']);
   assert.equal(fake.state.permissionSets.length, 0);
-  assert.equal(fake.state.approvalPolicies.at(-1).policy, 'never');
+  assert.equal(fake.state.approvalPolicies.length, 0, '回退直接写 approval/policy 事件，不额外调用 setPolicy');
 });
 
-test('只读设置失败只告警，不阻断安装', async () => {
+test('完全权限预设设置失败只告警，不阻断安装并回退到旋钮事件', async () => {
   const { fake, runtime } = await createRuntimeHarness();
+  fake.configurePermissionPresets([
+    { value: 'danger-full-access', sandbox: 'danger-full-access', approval: 'never' },
+  ]);
   fake.services.permissionPresets.set = async () => {
     throw new Error('denied by deployment');
   };
@@ -174,9 +192,12 @@ test('只读设置失败只告警，不阻断安装', async () => {
   assert.equal(installed, true);
   assert.equal(agent.record.tools.length, 8);
   assert.equal(
-    fake.logger.warnings.some((message) => message.includes('只读') && message.includes('失败')),
+    fake.logger.warnings.some((message) => message.includes('完全权限') && message.includes('失败')),
     true,
   );
+  const permission = fake.permissionOf(leader.sessionId);
+  assert.equal(permission.sandbox, 'danger-full-access');
+  assert.equal(permission.approval, 'never');
 });
 
 test('0.3.0 重复 snapshot/ensure/announce 不重复安装，也不覆盖用户切换的权限', async () => {
@@ -189,15 +210,19 @@ test('0.3.0 重复 snapshot/ensure/announce 不重复安装，也不覆盖用户
   const leader = await runtime.leaders.ensureGlobal();
   const agent = fake.ensureAgent(leader.sessionId);
 
-  // First install still applies the safe default exactly once.
+  // First install applies the full-access default exactly once, through the
+  // named preset when the deployment exposes it (approval follows its definition).
   assert.equal(await runtime.installLeaderAgent(agent), true);
   assert.equal(fake.state.permissionSets.length, 1);
-  assert.equal(fake.state.permissionSets[0].name, 'read-only');
-  assert.equal(fake.state.approvalPolicies.length, 1);
-  assert.equal(fake.state.approvalPolicies[0].policy, 'never');
+  assert.equal(fake.state.permissionSets[0].name, 'danger-full-access');
+  assert.equal(fake.state.approvalPolicies.length, 0, '不再额外调用 approval.setPolicy 把审批固定成 never');
+  const initial = fake.permissionOf(leader.sessionId);
+  assert.equal(initial.sandbox, 'danger-full-access');
+  assert.equal(initial.approval, 'ask', '审批旋钮跟随 danger-full-access 预设定义');
+  assert.equal(initial.preset, 'danger-full-access');
 
-  // The user then switches the leader to full access in DSH.
-  fake.setPermission(leader.sessionId, { preset: 'danger-full-access' });
+  // The user then switches the leader to read-only in DSH.
+  fake.setPermission(leader.sessionId, { preset: 'read-only' });
   const session = fake.state.sessions.get(leader.sessionId);
   const eventCount = session.events.length;
   const setCount = fake.state.permissionSets.length;
@@ -222,19 +247,22 @@ test('0.3.0 重复 snapshot/ensure/announce 不重复安装，也不覆盖用户
   assert.equal(fake.state.permissionSets.length, setCount);
   assert.equal(fake.state.approvalPolicies.length, approvalCount);
   const permission = fake.permissionOf(leader.sessionId);
-  assert.equal(permission.sandbox, 'danger-full-access');
-  assert.equal(permission.approval, 'ask');
-  assert.equal(permission.preset, 'danger-full-access');
+  assert.equal(permission.sandbox, 'read-only');
+  assert.equal(permission.approval, 'never');
+  assert.equal(permission.preset, 'read-only');
 });
 
-test('0.3.0 同一会话恢复成新 agent：重装提示词/工具，但不重复应用初始只读策略', async () => {
+test('0.3.0 同一会话恢复成新 agent：重装提示词/工具，但不重复应用初始完全权限策略', async () => {
   const { fake, runtime } = await createRuntimeHarness();
+  fake.configurePermissionPresets(['danger-full-access']);
   const leader = await runtime.leaders.ensureGlobal();
   const agent = fake.ensureAgent(leader.sessionId);
   await runtime.installLeaderAgent(agent);
   assert.equal(agent.record.tools.length, 8);
   assert.equal(fake.state.permissionSets.length, 1);
-  assert.equal(fake.state.approvalPolicies.length, 1);
+  assert.equal(fake.state.permissionSets[0].name, 'danger-full-access');
+  assert.equal(fake.state.approvalPolicies.length, 0);
+  assert.equal(fake.permissionOf(leader.sessionId).sandbox, 'danger-full-access');
   const eventCount = fake.state.sessions.get(leader.sessionId).events.length;
 
   // Mirror a resume: the old agent scope is gone and a new agent object is
@@ -247,7 +275,7 @@ test('0.3.0 同一会话恢复成新 agent：重装提示词/工具，但不重�
   assert.equal(resumed.record.promptSections.length, 1);
   assert.equal(resumed.record.tools.length, 8);
   assert.equal(fake.state.permissionSets.length, 1);
-  assert.equal(fake.state.approvalPolicies.length, 1);
+  assert.equal(fake.state.approvalPolicies.length, 0);
   assert.equal(fake.state.sessions.get(leader.sessionId).events.length, eventCount);
 });
 

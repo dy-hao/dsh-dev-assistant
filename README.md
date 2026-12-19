@@ -159,7 +159,7 @@ dsh-dev-assistant/
   - 主槽声明 session 作用域的子槽 `devassistant.chat`（leader）与 `devassistant.side`（右侧会话），面板分别用 `sessions.retain(leaderSessionId, { source: 'devassistant' })` / `sessions.retain(sideSessionId, { source: 'devassistant-side' })` 持有会话，并用 `SessionProvider` 绑定给子槽。
   - 子槽内调用 `renderFactorySlot('conversation.content', { variant: 'embedded', ... }, { slots: { views: FixedChatConversationView } })`，直接复用 DSH 原生的消息流与输入框（`renderSlot('conversation.session', { view: 'chat' })`）。这段嵌入桥来自 DSH 的 MIT 开源实现，署名见 `THIRD_PARTY_NOTICES.md`。
   - 聊天区自带 DSH 原生能力：markdown 渲染、代码块与复制、工具调用/推理过程、附件上传、`@` 提及、`/` 命令、模型选择、生成中停止、审批/提问卡片、消息复制/重试/重新生成、流式输出与滚动、排队/插话等（以当前 DSH 版本的原生 Chat 为准）。
-  - **面板内文件打开（修复 `sidebarRight: no session surface is mounted`）**：DSH 的 `conversation.view` 把文件打开交给 `sidebarRight.openResource`，而 `ui-sidebar-right` 只在主面板为会话视图时设置 on-screen 会话；小助面板激活时该值为 `undefined`，所以文件链接、工具行号、present 产出卡片、`@` 文件提及都会抛错。插件在面板激活期间只包装 `sidebarRight.openResource` 的文件地址分支：改用 DSH 自己的 `remote.workspaceFiles` 读取，在面板内弹层预览（文本按行号显示并高亮目标行，常见图片用 Blob URL 显示），保留路径与 `line`；读取失败显示中英文可读提示，不把原始错误抛给 ChatView。普通会话视图仍原样走 DSH 原生右栏，不改变其行为。`data-devassistant-file-preview` / `data-file-preview-line` / `data-devassistant-file-preview-error` 可用于 DOM 核对。
+  - **面板内文件打开（修复 `sidebarRight: no session surface is mounted`）**：DSH 的 `conversation.view` 把文件打开交给 `sidebarRight.openResource`，而 `ui-sidebar-right` 只在主面板为会话视图时设置 on-screen 会话；小助面板激活时该值为 `undefined`，所以文件链接、工具行号、present 产出卡片、`@` 文件提及都会抛错。插件在面板激活期间只包装 `sidebarRight.openResource` 的文件地址分支：先 `sessions.retain(sessionId, { source: 'devassistant-preview' })` 并 `await reference.ready`，再用 `reference.binding.ctx.get('remote.workspaceFiles')` 读取，最后 `release`。注意必须**直取** `remote.workspaceFiles` 命名空间服务；`ctx.get('remote').workspaceFiles` / `ctx.remote.workspaceFiles` 在当前 Cordis 下会回落到 service owner ctx，丢掉 session 身份，仍会触发 `requires a "agent" Context`。文件在面板内弹层预览（文本按行号显示并高亮目标行，常见图片用 Blob URL 显示），保留路径与 `line`；读取失败显示中英文可读提示和一行可复制的错误摘要（`data-devassistant-file-preview-detail`），不把原始错误抛给 ChatView。普通会话视图仍原样走 DSH 原生右栏，不改变其行为。`data-devassistant-file-preview` / `data-file-preview-line` / `data-devassistant-file-preview-error` 可用于 DOM 核对。
   - **思考过程默认收起**：assistant 的 reasoning 由 DSH 原生 Chat 的 `ReasoningRow` 渲染，初始化折叠，点击展开；普通回答由独立的 AssistantMarkdown 渲染，不混入。
   - **任务理解 + 会话框**：任务卡、提醒的折叠详情和右栏任务详情都显示「理解」块：优先用 Host 保存的 `task.understanding`，缺失时从 leader 对话里提到任务标题的句子兜底，再退回任务标题；不在前端编造。下方是「会话框」卡片，点击在主面板右侧打开该执行会话。`data-devassistant-understanding` / `data-devassistant-sessionbox` 可用于 DOM 核对。
   - **右侧会话视图**：`.devassistant-body.has-side` 时布局为「主对话 | 任务板 | 右侧会话」三列；右侧头部显示会话标题/状态/关闭按钮（`data-devassistant-side`、`data-devassistant-side-native` 等）。重复点同一会话复用 retain，不重新挂载；关闭右侧后回到任务板。
@@ -193,8 +193,8 @@ dsh-dev-assistant/
 ## 开发与测试
 
 - 语法检查：`npm run check`（等价于 `package.json` 里的 `node --check` 命令）
-- 测试：`npm test`（`node --test test/host/*.test.js test/client/*.test.js`），当前 **163** 个用例全部通过。
-- 测试只用 Node 内置模块，无第三方测试依赖；用例覆盖 Host 路由/任务/工具/存储/提示词/安装（含待处理通知、返工/重派/隐藏、状态计数），以及 Client 的槽注册、右侧会话、面板驻留、隐藏规则、任务操作、待处理提示与面板内文件预览（无会话面降级、行号保留、错误可读、图片、普通会话原路径）。
+- 测试：`npm test`（`node --test test/host/*.test.js test/client/*.test.js`），当前 **164** 个用例全部通过。
+- 测试只用 Node 内置模块，无第三方测试依赖；用例覆盖 Host 路由/任务/工具/存储/提示词/安装（含待处理通知、返工/重派/隐藏、状态计数），以及 Client 的槽注册、右侧会话、面板驻留、隐藏规则、任务操作、待处理提示与面板内文件预览（无会话面降级、session 作用域 remote 与 release、Context 错误映射、行号保留、错误可读、图片、普通会话原路径）。
 
 ## 许可证与合规
 

@@ -874,8 +874,20 @@
         if (/session-unavailable/.test(raw)) {
           return tri(`无法打开文件${label}：没有找到所属会话。`, `Could not open ${label}: its session is not available.`);
         }
+        if (/sessions-unavailable|session-scope-unavailable/.test(raw)) {
+          return tri(`当前 DSH 缺少会话服务或会话作用域，无法打开文件${label}。可切到普通会话后再打开。`, `This DSH build is missing the session service or its scope, so ${label} cannot be opened here. Switch to a normal conversation and open it there.`);
+        }
+        if (/requires a .*context|no client context adapter|client api:/.test(raw)) {
+          return tri(`无法在面板内读取${label}：当前 DSH 的文件读取接口需要会话作用域。请确认小助会话仍在线；若问题持续，可切到普通会话后再打开。`, `Could not read ${label} in this panel: this DSH build requires a session-scoped file read. Make sure the Dev Assistant session is still open; if it persists, switch to a normal conversation and open it there.`);
+        }
+        if (/not a regular file|not-regular-file|is a directory/.test(raw)) {
+          return tri(`这个路径不是普通文件（可能是文件夹），无法预览${label}。`, `${label} is not a regular file (it may be a directory) and cannot be previewed.`);
+        }
         if (/workspacefiles-unavailable|image-preview-unavailable/.test(raw)) {
           return tri(`当前 DSH 版本没有提供文件读取能力，无法打开文件${label}。可切到普通会话后再打开。`, `This DSH build does not expose file reads, so ${label} cannot be opened here. Switch to a normal conversation and open it there.`);
+        }
+        if (/gateway\/internal|gateway\/bad-request/.test(raw)) {
+          return tri(`DSH 拒绝了${label} 的读取请求。请稍后重试，或切到普通会话后再打开。`, `DSH rejected the read request for ${label}. Try again later, or switch to a normal conversation and open it there.`);
         }
         if (/enoent|not found|no such file|not-found/.test(raw)) {
           return tri(`找不到文件${label}。请确认文件是否仍然存在。`, `File ${label} was not found. Check that it still exists.`);
@@ -893,6 +905,53 @@
           return tri(`无法识别文件链接${label}。`, `The file address ${label} is not recognized.`);
         }
         return tri(`无法打开文件${label}。请确认文件仍然存在且可读取。`, `Could not open ${label}. Check that the file exists and is readable.`);
+      }
+
+      /** 保留一行可复制的底层摘要，便于排查 gateway/context 问题；主文案仍保持友好。 */
+      function previewErrorDetail(error) {
+        const code = String(error?.code ?? '').trim();
+        const message = String(error?.message ?? error ?? '').trim();
+        return [code, message].filter(Boolean).join(' · ').slice(0, 600);
+      }
+
+      /**
+       * 取得绑定到 session 作用域 ctx 的 workspaceFiles。
+       *
+       * DSH 的 workspaceFiles/read(…, readBytes) 带 `source:"lookup"` 的
+       * workspaceFileScope 参数；dsh-api-gateway 在 prepareInvocation 里不会从调用
+       * 参数读取它，而是从 callerCtx 推导：adapter.identity(callerCtx)。session-controller
+       * 的 "agent" adapter 用 sessions.sessionOf(ctx) 取 sessionId，所以根 ctx 必然得到
+       * undefined 并抛 `requires a "agent" Context`。这里必须传入 sessions.retain 拿到的
+       * reference.binding.ctx（session 作用域上下文），remote 才会绑定到该作用域。
+       *
+       * 用 DSH 2.0.18 安装目录里的 Cordis 做过最小探针：
+       *   scopeCtx.get('remote.workspaceFiles')      → this.ctx 仍是 scopeCtx
+       *   scopeCtx.get('remote').workspaceFiles       → 回落到 service owner ctx
+       *   scopeCtx.remote.workspaceFiles              → 同样回落到 service owner ctx
+       * 所以必须直取 `remote.workspaceFiles` 这个命名空间服务；经 `remote`
+       * 代理再取 `.workspaceFiles` 会丢掉 session 身份，仍会触发 Context 错误。
+       */
+      function workspaceFilesForScope(scopeCtx) {
+        if (!scopeCtx) return null;
+        const usable = (files) =>
+          files && (typeof files.read === 'function' || typeof files.readBytes === 'function') ? files : null;
+        try {
+          const direct =
+            typeof scopeCtx.get === 'function'
+              ? scopeCtx.get('remote.workspaceFiles')
+              : scopeCtx['remote.workspaceFiles'];
+          const files = usable(direct);
+          if (files) return files;
+        } catch {
+          /* fall through */
+        }
+        try {
+          const files = usable(scopeCtx['remote.workspaceFiles']);
+          if (files) return files;
+        } catch {
+          /* fall through */
+        }
+        return null;
       }
 
       function revokeFilePreviewUrl() {
@@ -942,6 +1001,7 @@
         const token = ++filePreviewSeq;
         revokeFilePreviewUrl();
         if (!parsed) {
+          const unsupported = new Error('unsupported-address');
           store.set({
             filePreview: {
               id: token,
@@ -949,7 +1009,8 @@
               address: String(address ?? ''),
               path: String(address ?? ''),
               line,
-              error: previewErrorText(new Error('unsupported-address'), String(address ?? '')),
+              error: previewErrorText(unsupported, String(address ?? '')),
+              errorDetail: previewErrorDetail(unsupported),
             },
           });
           return;
@@ -970,13 +1031,20 @@
       }
 
       async function loadPanelFilePreview(preview) {
+        let reference = null;
         try {
           if (!preview.sessionId) throw new Error('session-unavailable');
-          const remote = getService('remote');
-          const files = remote?.workspaceFiles;
-          if (!files || (typeof files.read !== 'function' && typeof files.readBytes !== 'function')) {
-            throw new Error('workspaceFiles-unavailable');
-          }
+          const sessions = getService('sessions');
+          if (!sessions || typeof sessions.retain !== 'function') throw new Error('sessions-unavailable');
+          // 0.3.2：workspaceFiles 的 lookup 参数要从 callerCtx 的 session 身份推导；
+          // 根 ctx 没有该身份，必须用 retain 后的 session 作用域 ctx 调 remote。
+          reference = sessions.retain(preview.sessionId, { source: 'devassistant-preview' });
+          await reference.ready;
+          const scopeCtx = reference.binding?.ctx;
+          if (!scopeCtx) throw new Error('session-scope-unavailable');
+          const files = workspaceFilesForScope(scopeCtx);
+          if (!files) throw new Error('workspaceFiles-unavailable');
+          if (preview.id !== filePreviewSeq) return;
           const kind = filePreviewKind(preview.path);
           if (kind.kind === 'image') {
             if (typeof files.readBytes !== 'function') throw new Error('image-preview-unavailable');
@@ -1025,8 +1093,22 @@
           });
         } catch (error) {
           if (preview.id !== filePreviewSeq) return;
-          // 读取失败只写可读提示；不把原始错误抛给 ChatView。
-          store.set({ filePreview: { ...preview, status: 'error', error: previewErrorText(error, preview.path) } });
+          // 读取失败只写可读提示；不把原始错误抛给 ChatView。摘要另存，便于排查。
+          store.set({
+            filePreview: {
+              ...preview,
+              status: 'error',
+              error: previewErrorText(error, preview.path),
+              errorDetail: previewErrorDetail(error),
+            },
+          });
+        } finally {
+          // 无论成功、失败、还是被新的预览/关闭/切面板抢占，都释放这次 retain。
+          try {
+            reference?.release?.();
+          } catch {
+            /* ignore */
+          }
         }
       }
 
@@ -1073,6 +1155,7 @@
                   path: address,
                   line: previewLineOf(options),
                   error: previewErrorText(error, address),
+                  errorDetail: previewErrorDetail(error),
                 },
               });
             }
@@ -1991,6 +2074,10 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
 .devassistant-file-preview-close:hover { background:var(--devassistant-hover); color:var(--devassistant-label); }
 .devassistant-file-preview-body { flex:1 1 auto; min-height:0; overflow:auto; padding:12px 14px; background:var(--devassistant-bg); }
 .devassistant-file-preview-state { display:flex; align-items:center; gap:8px; padding:20px 4px; font-size:12.5px; line-height:1.6; color:var(--devassistant-label-2); }
+.devassistant-file-preview-state-error { flex-direction:column; align-items:flex-start; gap:8px; }
+.devassistant-file-preview-detail { display:flex; align-items:flex-start; gap:6px; max-width:100%; font-size:11px; line-height:1.5; color:var(--devassistant-label-2); }
+.devassistant-file-preview-detail-label { flex:none; opacity:.75; }
+.devassistant-file-preview-detail-code { min-width:0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap; word-break:break-word; user-select:text; }
 .devassistant-file-preview-image-wrap { display:flex; align-items:center; justify-content:center; min-height:100%; }
 .devassistant-file-preview-image { max-width:100%; max-height:68vh; object-fit:contain; border-radius:8px; }
 .devassistant-file-preview-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; line-height:1.65; min-width:max-content; }
@@ -3799,11 +3886,22 @@ html[data-devassistant-global-hidden] button:has([data-devassistant-entry]) { di
                 ? h(
                     'div',
                     {
-                      className: 'devassistant-file-preview-state devassistant-error-text',
+                      className: 'devassistant-file-preview-state devassistant-file-preview-state-error devassistant-error-text',
                       role: 'alert',
                       'data-devassistant-file-preview-error': '1',
                     },
-                    preview.error || tri('无法打开文件', 'Could not open the file'),
+                    h('div', null, preview.error || tri('无法打开文件', 'Could not open the file')),
+                    preview.errorDetail
+                      ? h(
+                          'div',
+                          {
+                            className: 'devassistant-file-preview-detail',
+                            'data-devassistant-file-preview-detail': '1',
+                          },
+                          h('span', { className: 'devassistant-file-preview-detail-label' }, tri('错误摘要', 'Error summary')),
+                          h('code', { className: 'devassistant-file-preview-detail-code' }, preview.errorDetail),
+                        )
+                      : null,
                   )
                 : null,
               ready && preview.kind === 'image'

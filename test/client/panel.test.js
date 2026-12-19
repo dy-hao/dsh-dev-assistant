@@ -101,6 +101,7 @@ function createHarness({
   fetchHandler = null,
   sidebarRight: providedSidebarRight = null,
   remote = null,
+  sessions = null,
 } = {}) {
   const sessionValues = new Map();
   if (pinned) sessionValues.set('dsh-dev-assistant.panel-pin', JSON.stringify(pinned));
@@ -348,6 +349,7 @@ function createHarness({
         };
       }
       if (name === 'remote') return remote;
+      if (name === 'sessions') return sessions;
       return null;
     },
     layout,
@@ -1887,26 +1889,87 @@ test('0.3.0 面板条件提示条使用稳定 key，提示出现/消失时不会
 
 /* ------------------------------ 0.3.1：小助面板内文件打开（sidebarRight 无会话面） ------------------------------ */
 
-test('0.3.1 文件预览：小助面板激活且 sidebarRight 无会话面时，打开文件不抛错，改用插件预览并保留路径/行号', async () => {
-  const reads = [];
-  const remote = {
+/**
+ * 模拟 session-controller：根 ctx 的 remote 没有 session 身份，必须用
+ * sessions.retain 拿到的 reference.binding.ctx 直取 `remote.workspaceFiles`。
+ * 真实 Cordis 里 `scopeCtx.get('remote').workspaceFiles` / `scopeCtx.remote.workspaceFiles`
+ * 会回落到 service owner ctx；这里同样让它们指向会抛 Context 错误的 rootRemote，
+ * 确保测试能抓住“经 remote 代理再取 workspaceFiles”的回归。
+ */
+function previewSessionFixture({ read, readBytes } = {}) {
+  const calls = { retain: [], release: [], read: [], readBytes: [], root: [], direct: [] };
+  const workspaceFiles = {};
+  if (typeof read === 'function') {
+    workspaceFiles.read = async (...args) => {
+      calls.read.push(args);
+      return read(...args);
+    };
+  }
+  if (typeof readBytes === 'function') {
+    workspaceFiles.readBytes = async (...args) => {
+      calls.readBytes.push(args);
+      return readBytes(...args);
+    };
+  }
+  const rootRemote = {
     workspaceFiles: {
-      async read(sessionId, path, range, signal) {
-        reads.push({ sessionId, path, range, signal });
-        const lines = Array.from({ length: 200 }, (_, index) => `line ${index + 1}`);
-        const start = range.offset - 1;
-        return {
-          offset: range.offset,
-          text: lines.slice(start, start + range.limit).join('\n'),
-          lines: 200,
-          eof: true,
-          absolutePath: 'C:/work/demo/src/中文 file.js',
-          bytes: 2048,
-        };
+      async read(...args) {
+        calls.root.push(['read', ...args]);
+        throw new Error('client api: workspaceFiles/read requires a "agent" Context');
+      },
+      async readBytes(...args) {
+        calls.root.push(['readBytes', ...args]);
+        throw new Error('client api: workspaceFiles/readBytes requires a "agent" Context');
       },
     },
   };
-  const harness = createHarness({ initialPanel: 'devassistant', remote });
+  const sessions = {
+    retain(sessionId, options) {
+      calls.retain.push({ sessionId, options });
+      return {
+        ready: Promise.resolve(),
+        binding: {
+          ctx: {
+            remote: rootRemote,
+            get(name) {
+              if (name === 'remote.workspaceFiles') {
+                calls.direct.push(name);
+                return workspaceFiles;
+              }
+              if (name === 'remote') return rootRemote;
+              return null;
+            },
+          },
+        },
+        release() {
+          calls.release.push(sessionId);
+        },
+      };
+    },
+  };
+  return { calls, rootRemote, sessions };
+}
+
+test('0.3.1 文件预览：小助面板激活且 sidebarRight 无会话面时，打开文件不抛错，改用插件预览并保留路径/行号', async () => {
+  const fixture = previewSessionFixture({
+    async read(sessionId, path, range) {
+      const lines = Array.from({ length: 200 }, (_, index) => `line ${index + 1}`);
+      const start = range.offset - 1;
+      return {
+        offset: range.offset,
+        text: lines.slice(start, start + range.limit).join('\n'),
+        lines: 200,
+        eof: true,
+        absolutePath: 'C:/work/demo/src/中文 file.js',
+        bytes: 2048,
+      };
+    },
+  });
+  const harness = createHarness({
+    initialPanel: 'devassistant',
+    remote: fixture.rootRemote,
+    sessions: fixture.sessions,
+  });
   try {
     harness.debug.store.set({
       snapshot: { leader: { sessionId: 'sess-leader', running: false }, tasks: [], settings: {}, conversation: [] },
@@ -1918,11 +1981,18 @@ test('0.3.1 文件预览：小助面板激活且 sidebarRight 无会话面时，
     );
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    assert.equal(reads.length, 1, '应通过 DSH 的 workspaceFiles 读取一次');
-    assert.equal(reads[0].sessionId, 'sess-leader');
-    assert.equal(reads[0].path, 'src/中文 file.js', '地址里的路径应正确解码');
-    assert.equal(reads[0].range.offset, 22, '应按目标行向前取一段，保留行号上下文');
-    assert.equal(reads[0].range.limit, 200, '预览页大小应固定，避免把大文件整份读入');
+    assert.equal(fixture.calls.retain.length, 1, '应按 session 持有一次引用');
+    assert.equal(fixture.calls.retain[0].sessionId, 'sess-leader');
+    assert.equal(fixture.calls.retain[0].options.source, 'devassistant-preview');
+    assert.equal(fixture.calls.release.length, 1, '读取完成后必须 release session 引用');
+    assert.equal(fixture.calls.release[0], 'sess-leader');
+    assert.ok(fixture.calls.direct.includes('remote.workspaceFiles'), '应直取 session 作用域的 remote.workspaceFiles 命名空间服务');
+    assert.equal(fixture.calls.read.length, 1, '应通过 session 作用域的 workspaceFiles 读取一次');
+    assert.equal(fixture.calls.read[0][0], 'sess-leader');
+    assert.equal(fixture.calls.read[0][1], 'src/中文 file.js', '地址里的路径应正确解码');
+    assert.equal(fixture.calls.read[0][2].offset, 22, '应按目标行向前取一段，保留行号上下文');
+    assert.equal(fixture.calls.read[0][2].limit, 200, '预览页大小应固定，避免把大文件整份读入');
+    assert.equal(fixture.calls.root.length, 0, '不得使用没有 session 身份的根 ctx remote');
     assert.equal(harness.openResourceCalls.length, 0, '面板内不应再调用会抛错的 sidebarRight.openResource');
 
     const preview = harness.debug.store.get().filePreview;
@@ -1951,14 +2021,16 @@ test('0.3.1 文件预览：小助面板激活且 sidebarRight 无会话面时，
 });
 
 test('0.3.1 文件预览：文件不存在/读取失败时显示可读提示，不把原始错误抛给 ChatView', async () => {
-  const remote = {
-    workspaceFiles: {
-      async read() {
-        throw new Error('ENOENT: no such file or directory');
-      },
+  const fixture = previewSessionFixture({
+    async read() {
+      throw new Error('ENOENT: no such file or directory');
     },
-  };
-  const harness = createHarness({ initialPanel: 'devassistant', remote });
+  });
+  const harness = createHarness({
+    initialPanel: 'devassistant',
+    remote: fixture.rootRemote,
+    sessions: fixture.sessions,
+  });
   try {
     harness.debug.store.set({
       snapshot: { leader: { sessionId: 'sess-leader', running: false }, tasks: [], settings: {}, conversation: [] },
@@ -1972,6 +2044,9 @@ test('0.3.1 文件预览：文件不存在/读取失败时显示可读提示，�
     assert.match(preview.error, /找不到文件/);
     assert.match(preview.error, /src\/missing\.js/);
     assert.doesNotMatch(preview.error, /sidebarRight|no session surface|ENOENT/i);
+    assert.match(preview.errorDetail, /ENOENT/);
+    assert.equal(fixture.calls.release.length, 1, '读取失败也要 release session 引用');
+    assert.equal(fixture.calls.root.length, 0, '不得使用没有 session 身份的根 ctx remote');
 
     const tree = renderTree(componentOf(harness, 'main', 'devassistant')({}));
     const error = findAll(tree, (node) => node.props?.['data-devassistant-file-preview-error'])[0];
@@ -1983,7 +2058,12 @@ test('0.3.1 文件预览：文件不存在/读取失败时显示可读提示，�
 });
 
 test('0.3.1 文件预览：缺少 remote.workspaceFiles 时也给出可读降级提示', async () => {
-  const harness = createHarness({ initialPanel: 'devassistant' });
+  const fixture = previewSessionFixture();
+  const harness = createHarness({
+    initialPanel: 'devassistant',
+    remote: fixture.rootRemote,
+    sessions: fixture.sessions,
+  });
   try {
     harness.debug.store.set({
       snapshot: { leader: { sessionId: 'sess-leader', running: false }, tasks: [], settings: {}, conversation: [] },
@@ -1996,29 +2076,70 @@ test('0.3.1 文件预览：缺少 remote.workspaceFiles 时也给出可读降级
     const preview = harness.debug.store.get().filePreview;
     assert.equal(preview.status, 'error');
     assert.match(preview.error, /无法打开文件|无法读取文件/);
-    assert.doesNotMatch(preview.error, /sidebarRight|no session surface/i);
+    assert.doesNotMatch(preview.error, /sidebarRight|no session surface|client api/i);
+    assert.equal(fixture.calls.release.length, 1, '缺少 workspaceFiles 也要 release session 引用');
+    assert.equal(fixture.calls.root.length, 0, '不得回退到根 ctx remote');
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('0.3.1 文件预览：session 作用域 remote 的 Context 错误被映射，错误摘要可复制排查', async () => {
+  const fixture = previewSessionFixture({
+    async read() {
+      const error = new Error('client api: workspaceFiles/read requires a "agent" Context');
+      error.code = 'gateway/internal';
+      throw error;
+    },
+  });
+  const harness = createHarness({
+    initialPanel: 'devassistant',
+    remote: fixture.rootRemote,
+    sessions: fixture.sessions,
+  });
+  try {
+    harness.debug.store.set({
+      snapshot: { leader: { sessionId: 'sess-leader', running: false }, tasks: [], settings: {}, conversation: [] },
+    });
+    assert.doesNotThrow(() =>
+      harness.sidebarRight.openResource('dsh-resource://file/session/sess-leader/src/app.js'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const preview = harness.debug.store.get().filePreview;
+    assert.equal(preview.status, 'error');
+    assert.match(preview.error, /会话作用域/);
+    assert.doesNotMatch(preview.error, /client api|requires a "agent" Context/i);
+    assert.match(preview.errorDetail, /client api: workspaceFiles\/read requires a "agent" Context/);
+    assert.match(preview.errorDetail, /gateway\/internal/);
+    assert.equal(fixture.calls.release.length, 1, 'Context 错误也要 release session 引用');
+
+    const tree = renderTree(componentOf(harness, 'main', 'devassistant')({}));
+    const detail = findAll(tree, (node) => node.props?.['data-devassistant-file-preview-detail'])[0];
+    assert.ok(detail, '错误摘要应渲染为可复制的 data 属性');
+    assert.match(textOf(detail), /client api: workspaceFiles\/read/);
   } finally {
     harness.dispose();
   }
 });
 
 test('0.3.1 文件预览：图片文件通过 workspaceFiles.readBytes 在插件内预览', async () => {
-  const reads = [];
-  const remote = {
-    workspaceFiles: {
-      async readBytes(sessionId, path, options, signal) {
-        reads.push({ sessionId, path, options, signal });
-        return {
-          offset: 0,
-          data: new Uint8Array([137, 80, 78, 71]),
-          eof: true,
-          absolutePath: 'C:/work/demo/assets/pic.png',
-          bytes: 4,
-        };
-      },
+  const fixture = previewSessionFixture({
+    async readBytes() {
+      return {
+        offset: 0,
+        data: new Uint8Array([137, 80, 78, 71]),
+        eof: true,
+        absolutePath: 'C:/work/demo/assets/pic.png',
+        bytes: 4,
+      };
     },
-  };
-  const harness = createHarness({ initialPanel: 'devassistant', remote });
+  });
+  const harness = createHarness({
+    initialPanel: 'devassistant',
+    remote: fixture.rootRemote,
+    sessions: fixture.sessions,
+  });
   try {
     harness.debug.store.set({
       snapshot: { leader: { sessionId: 'sess-leader', running: false }, tasks: [], settings: {}, conversation: [] },
@@ -2028,8 +2149,11 @@ test('0.3.1 文件预览：图片文件通过 workspaceFiles.readBytes 在插件
     );
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    assert.equal(reads.length, 1, '图片应通过 readBytes 读取');
-    assert.equal(reads[0].path, 'assets/pic.png');
+    assert.equal(fixture.calls.readBytes.length, 1, '图片应通过 session 作用域的 readBytes 读取');
+    assert.equal(fixture.calls.readBytes[0][1], 'assets/pic.png');
+    assert.equal(fixture.calls.retain.length, 1);
+    assert.equal(fixture.calls.release.length, 1, '图片读取完成后也要 release session 引用');
+    assert.equal(fixture.calls.root.length, 0, '不得使用根 ctx remote');
     const preview = harness.debug.store.get().filePreview;
     assert.equal(preview.status, 'ready');
     assert.equal(preview.kind, 'image');
@@ -2044,10 +2168,17 @@ test('0.3.1 文件预览：图片文件通过 workspaceFiles.readBytes 在插件
   }
 });
 
-test('0.3.1 文件预览：切到普通会话再切回小助时，普通会话仍走 sidebarRight 原路径，小助面板恢复插件预览', () => {
+test('0.3.1 文件预览：切到普通会话再切回小助时，普通会话仍走 sidebarRight 原路径，小助面板恢复插件预览', async () => {
   const calls = [];
+  const fixture = previewSessionFixture({
+    async read() {
+      return { offset: 1, text: 'line 1', lines: 1, eof: true, bytes: 6 };
+    },
+  });
   const harness = createHarness({
     initialPanel: null,
+    remote: fixture.rootRemote,
+    sessions: fixture.sessions,
     sidebarRight: {
       openResource(address, options) {
         calls.push({ address, options });
@@ -2059,12 +2190,16 @@ test('0.3.1 文件预览：切到普通会话再切回小助时，普通会话�
     harness.sidebarRight.openResource(address, { params: { line: 7 } });
     assert.equal(calls.length, 1, '普通会话视图应保留 sidebarRight 原路径');
     assert.equal(harness.debug.store.get().filePreview, null, '普通会话不应打开插件预览');
+    assert.equal(fixture.calls.retain.length, 0, '普通会话不应为插件预览 retain session');
 
     harness.layout.selectPanel('devassistant');
     assert.doesNotThrow(() => harness.sidebarRight.openResource(address, { params: { line: 7 } }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(calls.length, 1, '小助面板激活后不再调用会失败的 sidebarRight 原路径');
     assert.ok(harness.debug.store.get().filePreview, '小助面板激活后改用插件预览');
     assert.equal(harness.debug.store.get().filePreview.line, 7);
+    assert.equal(fixture.calls.retain.length, 1);
+    assert.equal(fixture.calls.release.length, 1);
 
     harness.layout.selectPanel(null);
     harness.sidebarRight.openResource(address, { params: { line: 9 } });
